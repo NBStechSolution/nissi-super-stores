@@ -1,0 +1,14 @@
+-- ==============================================================================
+-- NISSI SUPER STORES - DATABASE SCHEMA REFERENCE
+--
+-- IMPORTANT:
+-- Do NOT use legacy `using (true)` public write policies.
+-- The authoritative, production-hardened schema, RLS policies, triggers,
+-- RPC functions, and seed data live in:
+--   1. supabase/migrations/20261003120000_production_schema_baseline.sql
+--   2. supabase/migrations/20261210120000_complete_production_alignment.sql
+--   3. supabase/seed.sql
+--
+-- Apply migrations with Supabase CLI (`supabase db push`) or run those files
+-- in order inside the Supabase Dashboard SQL Editor.
+-- ==============================================================================
