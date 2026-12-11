@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { X, Plus, Minus, Trash2, ArrowRight, ShoppingBag, ShieldCheck, Tag, Sparkles } from 'lucide-react';
+import { X, Plus, Minus, Trash2, ArrowRight, ShoppingBag, ShieldCheck, Tag, Sparkles, Zap } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 
 export default function CartDrawer() {
@@ -13,6 +13,12 @@ export default function CartDrawer() {
     clearCart,
     cartSubtotal,
     deliveryFee,
+    emergencyFee,
+    EMERGENCY_DELIVERY_FEE,
+    selectedDeliveryType,
+    setSelectedDeliveryType,
+    emergencyAvailable,
+    staffAvailable,
     MIN_ORDER_FREE_DELIVERY,
     amountNeededForFreeDelivery,
     grandTotal,
@@ -31,6 +37,7 @@ export default function CartDrawer() {
   } = useStore();
 
   const [couponInput, setCouponInput] = useState('');
+  const [brokenImages, setBrokenImages] = useState({});
   const canCheckout = isStoreOpen && !isHolidayClosed;
 
   const handleCheckoutClick = () => {
@@ -134,7 +141,7 @@ export default function CartDrawer() {
                   <div className="text-5xl">🛒</div>
                   <h3 className="font-serif font-semibold text-base text-ink">Your cart is empty</h3>
                   <p className="text-xs text-ink-soft max-w-xs leading-relaxed">
-                    Explore raw rice, unpolished dal, fresh milk, pickles, or daily pooja items to fill your basket. Minimum order for free delivery is ₹199.
+                    Explore raw rice, unpolished dal, fresh milk, pickles, or daily pooja items to fill your basket. Minimum order for free delivery is ₹{MIN_ORDER_FREE_DELIVERY}.
                   </p>
                   <button
                     onClick={() => setIsCartOpen(false)}
@@ -146,7 +153,14 @@ export default function CartDrawer() {
               ) : (
                 cart.map((item) => {
                   const liveProduct = products.find((p) => p.id === item.id);
-                  const maxStock = item.selectedVariant?.stock ?? liveProduct?.stock ?? item.stock;
+                  const liveVariants = Array.isArray(liveProduct?.variants) ? liveProduct.variants : [];
+                  const targetUnit = item.selectedVariant?.unit || item.unit;
+                  const matchedVariant = liveVariants.find((v) => v.unit === targetUnit) || null;
+                  const maxStock =
+                    matchedVariant?.stock ??
+                    liveProduct?.stock ??
+                    item.selectedVariant?.stock ??
+                    item.stock;
                   const itemId = item.cartItemId || item.id;
 
                   return (
@@ -155,14 +169,14 @@ export default function CartDrawer() {
                       className="bg-cardcream border border-hairline rounded-2xl p-3 sm:p-3.5 flex items-center justify-between gap-2.5 sm:gap-3 shadow-xs"
                     >
                       <div className="w-14 h-14 bg-paper rounded-xl flex items-center justify-center overflow-hidden flex-shrink-0 border border-hairline/60">
-                        {item.image2D ? (
+                        {item.image2D && !brokenImages[itemId] ? (
                           <img
                             src={item.image2D}
                             alt={item.name}
                             className="w-full h-full object-cover"
-                            onError={(e) => {
-                              e.target.style.display = 'none';
-                            }}
+                            onError={() =>
+                              setBrokenImages((prev) => ({ ...prev, [itemId]: true }))
+                            }
                           />
                         ) : (
                           <span className="text-2xl">{item.fallbackEmoji || '🧺'}</span>
@@ -287,6 +301,32 @@ export default function CartDrawer() {
                   )}
                 </div>
 
+                {/* Emergency Delivery Toggle (Pay ₹10 for 15-Min Express) */}
+                {emergencyAvailable && staffAvailable && (
+                  <label className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border text-xs cursor-pointer transition-colors ${
+                    selectedDeliveryType === 'Emergency'
+                      ? 'bg-kumkum/10 border-kumkum/40 text-ink'
+                      : 'bg-paper border-hairline text-ink-soft hover:border-kumkum/30'
+                  }`}>
+                    <span className="flex items-center gap-2 font-semibold text-ink">
+                      <Zap className={`w-4 h-4 shrink-0 ${selectedDeliveryType === 'Emergency' ? 'text-kumkum fill-kumkum' : 'text-saffron-base'}`} />
+                      <span>
+                        Need Emergency Delivery?{' '}
+                        <strong className="text-kumkum">Pay ₹{EMERGENCY_DELIVERY_FEE || 10}</strong>
+                        <span className="block text-[10px] font-normal text-ink-soft">
+                          Priority 15-min doorstep express dispatch
+                        </span>
+                      </span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={selectedDeliveryType === 'Emergency'}
+                      onChange={(e) => setSelectedDeliveryType?.(e.target.checked ? 'Emergency' : 'Normal')}
+                      className="accent-kumkum w-4 h-4 shrink-0"
+                    />
+                  </label>
+                )}
+
                 <div className="space-y-1.5 text-xs font-sans">
                   <div className="flex items-center justify-between text-ink-soft">
                     <span>Items Subtotal</span>
@@ -308,16 +348,26 @@ export default function CartDrawer() {
                       <span>Delivery Fee</span>
                       {deliveryFee > 0 && (
                         <span className="text-[10px] text-kumkum bg-kumkum/10 px-1.5 py-0.5 rounded font-semibold">
-                          Below ₹199
+                          Below ₹{MIN_ORDER_FREE_DELIVERY}
                         </span>
                       )}
                     </span>
                     {deliveryFee > 0 ? (
-                      <span className="font-mono font-bold text-kumkum">+₹10</span>
+                      <span className="font-mono font-bold text-kumkum">+₹{deliveryFee}</span>
                     ) : (
                       <span className="font-mono font-bold text-forest">₹0 (FREE)</span>
                     )}
                   </div>
+
+                  {emergencyFee > 0 && (
+                    <div className="flex items-center justify-between text-kumkum font-semibold">
+                      <span className="flex items-center gap-1">
+                        <Zap className="w-3 h-3 fill-kumkum" />
+                        <span>Emergency Delivery Charge</span>
+                      </span>
+                      <span className="font-mono font-bold">+₹{emergencyFee}</span>
+                    </div>
+                  )}
 
                   <div className="pt-2 border-t border-hairline flex items-center justify-between text-sm font-bold text-ink">
                     <span className="font-serif">Grand Total</span>

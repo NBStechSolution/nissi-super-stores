@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { INITIAL_PRODUCTS, TELUGU_TRANSLATIONS, getProductVariants } from '../data/mockData';
+import { INITIAL_PRODUCTS, TELUGU_TRANSLATIONS, DEFAULT_DELIVERY_ZONES, getProductVariants } from '../data/mockData';
 import { PAYMENT_CONFIG } from '../data/paymentConfig';
 import {
   fetchProductsFromSupabase,
@@ -30,6 +30,21 @@ import {
   subscribeToOrders,
   subscribeToProducts,
   subscribeToProductVariants,
+  subscribeToSubscriptions,
+  subscribeToUtilityTransactions,
+  subscribeToRiderProfiles,
+  subscribeToDeliveryZones,
+  subscribeToRiderSettlements,
+  uploadProductImageToSupabase,
+  fetchDeliveryZonesFromSupabase,
+  saveDeliveryZoneInSupabase,
+  deleteDeliveryZoneInSupabase,
+  toggleSubscriptionSkipDateInSupabase,
+  markSubscriptionsDispatchedInSupabase,
+  registerStockAlertInSupabase,
+  fetchRiderSettlementsFromSupabase,
+  settleRiderOrdersInSupabase,
+  fetchOrderEventsFromSupabase,
   mapOrderRow
 } from '../lib/supabaseSync';
 import { isSupabaseConfigured } from '../lib/supabaseClient';
@@ -40,6 +55,7 @@ import {
 } from '../lib/supabaseAuth';
 import {
   MIN_ORDER_FREE_DELIVERY,
+  EMERGENCY_DELIVERY_FEE,
   PROMO_COUPONS,
   isManagementRole,
   isStaffRole,
@@ -48,12 +64,47 @@ import {
   calculateCartTotals,
   mergeCartItem,
   computeNextDeliveryLabel,
-  restoreOrderStockInProducts
+  restoreOrderStockInProducts,
+  deductOrderStockInProducts,
+  normalizeUtilityTransaction,
+  syncCartWithCatalog,
+  checkDeliveryZone,
+  computeGstBreakdown,
+  buildDueMorningSubscriptions,
+  getProductTaxAndCostMeta
 } from '../utils/storeHelpers';
+
+const mapSubscriptionRow = (r) =>
+  r
+    ? {
+        id: r.id,
+        customerName: r.customer_name || r.customerName || 'Valued Customer',
+        phone: r.phone || '',
+        productId: r.product_id || r.productId || null,
+        productName: r.product_name || r.productName || '',
+        productNameTe: r.product_name_te || r.productNameTe || r.product_name || r.productName || '',
+        unit: r.unit || '1 Unit',
+        price: Number(r.price || 0),
+        quantity: Number(r.quantity || 1),
+        frequency: r.frequency || 'Daily',
+        deliveryTime: r.delivery_time || r.deliveryTime || '06:30 AM',
+        status: r.status || 'Active',
+        address: r.address || 'Doorstep Delivery',
+        nextDelivery: r.next_delivery || r.nextDelivery || 'Tomorrow, 06:30 AM',
+        skippedDates: Array.isArray(r.skipped_dates)
+          ? r.skipped_dates
+          : Array.isArray(r.skippedDates)
+          ? r.skippedDates
+          : [],
+        lastDispatchedDate: r.last_dispatched_date || r.lastDispatchedDate || '',
+        createdAt: r.created_at || r.createdAt || new Date().toISOString()
+      }
+    : null;
 
 const StoreContext = createContext();
 
 const readLocalJson = (key, fallback) => {
+  if (typeof localStorage === 'undefined') return fallback;
   try {
     const saved = localStorage.getItem(key);
     if (saved) return JSON.parse(saved);
@@ -64,6 +115,7 @@ const readLocalJson = (key, fallback) => {
 };
 
 const writeLocalJson = (key, value) => {
+  if (typeof localStorage === 'undefined') return;
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch (e) {
@@ -72,6 +124,9 @@ const writeLocalJson = (key, value) => {
 };
 
 const getOrCreateClientToken = () => {
+  if (typeof localStorage === 'undefined') {
+    return `tok-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
   try {
     const existing = localStorage.getItem('nissi_client_token_v1');
     if (existing) return existing;
@@ -87,6 +142,56 @@ const getOrCreateClientToken = () => {
 };
 
 const createDoorstepReference = () => `DOORSTEP-${Date.now().toString().slice(-6)}`;
+
+/** Builds a local fallback Morning Pass order when running in offline/demo mode. */
+const buildOfflineMorningPassOrder = (sub, prod, qty, catalogProducts) => {
+  const linePrice = Number(sub.price ?? prod?.price ?? 0);
+  const subtotal = linePrice * qty;
+  const { costPrice, gstRate, hsnCode } = getProductTaxAndCostMeta({ ...sub, price: linePrice }, prod);
+  const gstBreakdown = computeGstBreakdown(
+    [{ productId: sub.productId, quantity: qty, price: linePrice, gstRate }],
+    catalogProducts
+  );
+  const now = new Date();
+  const nowIso = now.toISOString();
+  return {
+    id: `ORD-MP-${now.getTime().toString().slice(-5)}-${Math.floor(Math.random() * 90 + 10)}`,
+    customerName: sub.customerName || 'Morning Pass Member',
+    phone: sub.phone || '',
+    address: sub.address || 'Morning Doorstep Pass',
+    pincode: '',
+    items: [
+      {
+        id: sub.productId,
+        productId: sub.productId,
+        name: sub.productName,
+        unit: sub.unit,
+        price: linePrice,
+        costPrice,
+        gstRate,
+        hsnCode,
+        quantity: qty
+      }
+    ],
+    subtotal,
+    discountAmount: 0,
+    appliedCoupon: null,
+    deliveryFee: 0,
+    gstAmount: gstBreakdown.totalTax,
+    totalAmount: subtotal,
+    deliveryType: 'Normal',
+    status: 'Confirmed',
+    placedAt: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    deliveryWindow: '6:00 AM – 6:30 AM (Morning Pass)',
+    isEmergency: false,
+    paymentMethod: 'Cash on Delivery (COD)',
+    paymentStatus: 'Unpaid (Collect at Doorstep)',
+    upiId: PAYMENT_CONFIG?.upiId || 'abicharan07@axl',
+    utr: '',
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+};
 
 const UTILITY_SERVICE_CARDS = INITIAL_PRODUCTS.filter((p) => p.isUtility);
 
@@ -121,7 +226,16 @@ const mergeProductsWithVariants = (remoteProducts, remoteVariants, prevProducts 
 };
 
 export const StoreProvider = ({ children }) => {
-  const [language, setLanguage] = useState('en');
+  const [language, setLanguage] = useState(() => {
+    const saved = readLocalJson('nissi_language_v1', 'en');
+    return saved === 'te' ? 'te' : 'en';
+  });
+  useEffect(() => {
+    writeLocalJson('nissi_language_v1', language);
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = language;
+    }
+  }, [language]);
   const [clientToken] = useState(() => getOrCreateClientToken());
 
   const [session] = useState(() => readLocalJson('nissi_user_session', null));
@@ -160,6 +274,33 @@ export const StoreProvider = ({ children }) => {
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
   const [productToDelete, setProductToDelete] = useState(null);
   const [riders, setRiders] = useState([]);
+  const [enforceDeliveryZones, setEnforceDeliveryZones] = useState(false);
+  const [deliveryZones, setDeliveryZones] = useState(() => {
+    const saved = readLocalJson('nissi_delivery_zones_v1', null);
+    return Array.isArray(saved) && saved.length > 0 ? saved : DEFAULT_DELIVERY_ZONES;
+  });
+  const [stockAlerts, setStockAlerts] = useState(() => {
+    const saved = readLocalJson('nissi_stock_alerts_v1', []);
+    return Array.isArray(saved) ? saved : [];
+  });
+  const stockAlertsRef = useRef(stockAlerts);
+  useEffect(() => {
+    stockAlertsRef.current = stockAlerts;
+    writeLocalJson('nissi_stock_alerts_v1', stockAlerts);
+  }, [stockAlerts]);
+  const [restockedBannerItems, setRestockedBannerItems] = useState([]);
+  const [riderSettlements, setRiderSettlements] = useState(() => {
+    const saved = readLocalJson('nissi_rider_settlements_v1', []);
+    return Array.isArray(saved) ? saved : [];
+  });
+
+  useEffect(() => {
+    writeLocalJson('nissi_delivery_zones_v1', deliveryZones);
+  }, [deliveryZones]);
+
+  useEffect(() => {
+    writeLocalJson('nissi_rider_settlements_v1', riderSettlements);
+  }, [riderSettlements]);
 
   // Sync Supabase Auth session & roles
   useEffect(() => {
@@ -226,6 +367,7 @@ export const StoreProvider = ({ children }) => {
     setHolidayReason(data.holiday_reason || '');
     setEmergencyAvailable(Boolean(data.emergency_available));
     setStaffAvailable(Boolean(data.staff_available));
+    setEnforceDeliveryZones(Boolean(data.enforce_delivery_zones));
     if (data.normal_window) {
       setNormalWindow(data.normal_window);
     }
@@ -247,17 +389,35 @@ export const StoreProvider = ({ children }) => {
       if (mounted && data) applyStoreSettingsRow(data);
     });
 
+    fetchDeliveryZonesFromSupabase().then((zones) => {
+      if (mounted && Array.isArray(zones) && zones.length > 0) {
+        setDeliveryZones(zones);
+      }
+    });
+
     const unsubscribe = subscribeToStoreSettings((row) => {
       if (mounted) applyStoreSettingsRow(row);
+    });
+
+    const unsubscribeZones = subscribeToDeliveryZones(() => {
+      fetchDeliveryZonesFromSupabase().then((zones) => {
+        if (mounted && Array.isArray(zones)) setDeliveryZones(zones);
+      });
     });
 
     return () => {
       mounted = false;
       unsubscribe();
+      unsubscribeZones();
     };
   }, [applyStoreSettingsRow]);
 
   const updateStoreSettings = useCallback(async (changes) => {
+    const prevEnforceZones = enforceDeliveryZones;
+    if (typeof changes.enforce_delivery_zones === 'boolean') {
+      setEnforceDeliveryZones(changes.enforce_delivery_zones);
+    }
+
     if (!isSupabaseConfigured) {
       if (typeof changes.is_store_open === 'boolean') setIsStoreOpen(changes.is_store_open);
       if (typeof changes.is_holiday_closed === 'boolean') setIsHolidayClosed(changes.is_holiday_closed);
@@ -268,8 +428,54 @@ export const StoreProvider = ({ children }) => {
       return true;
     }
 
-    return updateStoreSettingsInSupabase(changes);
-  }, []);
+    const ok = await updateStoreSettingsInSupabase(changes);
+    if (!ok && typeof changes.enforce_delivery_zones === 'boolean') {
+      setEnforceDeliveryZones(prevEnforceZones);
+    }
+    return ok;
+  }, [enforceDeliveryZones]);
+
+  const saveDeliveryZone = async (zone) => {
+    const cleanPin = String(zone?.pincode || '').replace(/\D/g, '').slice(0, 6);
+    if (cleanPin.length !== 6) return false;
+    const normalized = {
+      pincode: cleanPin,
+      areaName: String(zone.areaName || 'Service Area').trim(),
+      deliveryFee: Math.max(0, Number(zone.deliveryFee ?? 10)),
+      freeDeliveryMin: Math.max(0, Number(zone.freeDeliveryMin ?? 199)),
+      emergencyEnabled: zone.emergencyEnabled !== false,
+      estimatedMins: Math.max(5, Number(zone.estimatedMins ?? 15)),
+      isActive: zone.isActive !== false
+    };
+    const previousZones = deliveryZones;
+    setDeliveryZones((prev) => {
+      const exists = prev.some((z) => z.pincode === cleanPin);
+      return exists
+        ? prev.map((z) => (z.pincode === cleanPin ? normalized : z))
+        : [...prev, normalized].sort((a, b) => a.pincode.localeCompare(b.pincode));
+    });
+    if (isSupabaseConfigured) {
+      const ok = await saveDeliveryZoneInSupabase(normalized);
+      if (!ok) {
+        setDeliveryZones(previousZones);
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const deleteDeliveryZone = async (pincode) => {
+    const previousZones = deliveryZones;
+    setDeliveryZones((prev) => prev.filter((z) => z.pincode !== pincode));
+    if (isSupabaseConfigured) {
+      const ok = await deleteDeliveryZoneInSupabase(pincode);
+      if (!ok) {
+        setDeliveryZones(previousZones);
+        return false;
+      }
+    }
+    return true;
+  };
 
   // Purge legacy manager mode key
   useEffect(() => {
@@ -340,7 +546,7 @@ export const StoreProvider = ({ children }) => {
   const [utilityType, setUtilityType] = useState('electricity');
   const [utilityTransactions, setUtilityTransactions] = useState(() => {
     const saved = readLocalJson('nissi_utility_txns_v1', []);
-    return Array.isArray(saved) ? saved : [];
+    return Array.isArray(saved) ? saved.map(normalizeUtilityTransaction).filter(Boolean) : [];
   });
 
   useEffect(() => {
@@ -348,31 +554,39 @@ export const StoreProvider = ({ children }) => {
   }, [utilityTransactions]);
 
   useEffect(() => {
-    if (!isSupabaseConfigured) return;
+    if (!isSupabaseConfigured) return undefined;
     fetchUtilityTransactionsFromSupabase(clientToken, isManagementUser).then((rows) => {
-      if (Array.isArray(rows) && rows.length > 0) {
-        const mapped = rows.map((r) => ({
-          id: r.id,
-          serviceType: r.service_type,
-          provider: r.provider,
-          accountNumber: r.account_number,
-          amount: Number(r.amount),
-          customerPhone: r.customer_phone || '',
-          status: r.status,
-          referenceId: r.reference_id,
-          createdAt: r.created_at
-        }));
-        setUtilityTransactions(mapped);
+      if (Array.isArray(rows)) {
+        setUtilityTransactions(rows.map(normalizeUtilityTransaction).filter(Boolean));
       }
     });
+
+    if (!isManagementUser) return undefined;
+    const unsubscribeUtilities = subscribeToUtilityTransactions(() => {
+      fetchUtilityTransactionsFromSupabase(clientToken, true).then((rows) => {
+        if (Array.isArray(rows)) {
+          setUtilityTransactions(rows.map(normalizeUtilityTransaction).filter(Boolean));
+        }
+      });
+    });
+
+    return () => {
+      unsubscribeUtilities();
+    };
   }, [clientToken, isManagementUser]);
 
   const updateUtilityTransactionStatus = async (txnId, nextStatus) => {
+    const previousTxns = utilityTransactions;
     setUtilityTransactions((prev) =>
       prev.map((t) => (t.id === txnId ? { ...t, status: nextStatus } : t))
     );
     if (isSupabaseConfigured && isManagementUser) {
-      return updateUtilityTransactionStatusInSupabase(txnId, nextStatus);
+      const ok = await updateUtilityTransactionStatusInSupabase(txnId, nextStatus);
+      if (!ok) {
+        setUtilityTransactions(previousTxns);
+        return false;
+      }
+      return true;
     }
     return true;
   };
@@ -384,48 +598,52 @@ export const StoreProvider = ({ children }) => {
     }
 
     if (isSupabaseConfigured) {
-      const row = await createUtilityTransactionInSupabase({
+      const { txn, error } = await createUtilityTransactionInSupabase({
         serviceType,
         provider,
         accountNumber,
         amount: numAmount,
-        customerPhone: userPhone,
+        customerName: userName || 'Customer',
+        customerPhone: userPhone || '',
         token: clientToken
       });
-      if (row) {
-        const mapped = {
-          id: row.id,
-          serviceType: row.service_type,
-          provider: row.provider,
-          accountNumber: row.account_number,
-          amount: Number(row.amount),
-          status: row.status,
-          referenceId: row.reference_id,
-          createdAt: row.created_at
-        };
-        setUtilityTransactions((prev) => [mapped, ...prev]);
-        return { success: true, transaction: mapped };
+      if (!txn) {
+        return { success: false, error: error || 'Unable to record utility request right now.' };
       }
+      const mapped = normalizeUtilityTransaction(txn);
+      setUtilityTransactions((prev) => [mapped, ...prev.filter((t) => t.id !== mapped.id)]);
+      return { success: true, transaction: mapped };
     }
 
     const fallbackRef = `UTIL-${Math.floor(100000 + Math.random() * 900000)}`;
-    const localTxn = {
+    const localTxn = normalizeUtilityTransaction({
       id: fallbackRef,
       serviceType,
       provider,
       accountNumber: accountNumber.trim(),
       amount: numAmount,
+      customerName: userName || 'Customer',
+      customerPhone: userPhone || '',
       status: 'Submitted',
       referenceId: fallbackRef,
       createdAt: new Date().toISOString()
-    };
+    });
     setUtilityTransactions((prev) => [localTxn, ...prev]);
     return { success: true, transaction: localTxn };
   };
 
+  const refreshUtilityTransactions = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const rows = await fetchUtilityTransactionsFromSupabase(clientToken, isManagementUser);
+    if (Array.isArray(rows)) {
+      setUtilityTransactions(rows.map(normalizeUtilityTransaction).filter(Boolean));
+    }
+  }, [clientToken, isManagementUser]);
+
   const openUtilityModal = (type = 'electricity') => {
     setUtilityType(type);
     setIsUtilityModalOpen(true);
+    refreshUtilityTransactions().catch(() => {});
   };
 
   const [activeView, setActiveView] = useState('home');
@@ -448,6 +666,11 @@ export const StoreProvider = ({ children }) => {
     }
     return INITIAL_PRODUCTS;
   });
+
+  const productsRef = useRef(products);
+  useEffect(() => {
+    productsRef.current = products;
+  }, [products]);
 
   // Cart
   const [cart, setCart] = useState(() => {
@@ -509,29 +732,25 @@ export const StoreProvider = ({ children }) => {
   }, [subscriptions]);
 
   useEffect(() => {
-    if (!isSupabaseConfigured) return;
+    if (!isSupabaseConfigured) return undefined;
     fetchSubscriptionsFromSupabase(clientToken, isManagementUser).then((rows) => {
-      if (Array.isArray(rows) && rows.length > 0) {
-        const mapped = rows.map((r) => ({
-          id: r.id,
-          customerName: r.customer_name,
-          phone: r.phone,
-          productId: r.product_id,
-          productName: r.product_name,
-          productNameTe: r.product_name_te,
-          unit: r.unit,
-          price: Number(r.price),
-          quantity: Number(r.quantity),
-          frequency: r.frequency,
-          deliveryTime: r.delivery_time,
-          status: r.status,
-          address: r.address,
-          nextDelivery: r.next_delivery,
-          createdAt: r.created_at
-        }));
-        setSubscriptions(mapped);
+      if (Array.isArray(rows)) {
+        setSubscriptions(rows.map(mapSubscriptionRow).filter(Boolean));
       }
     });
+
+    if (!isManagementUser) return undefined;
+    const unsubscribeSubscriptions = subscribeToSubscriptions(() => {
+      fetchSubscriptionsFromSupabase(clientToken, true).then((rows) => {
+        if (Array.isArray(rows)) {
+          setSubscriptions(rows.map(mapSubscriptionRow).filter(Boolean));
+        }
+      });
+    });
+
+    return () => {
+      unsubscribeSubscriptions();
+    };
   }, [clientToken, isManagementUser]);
 
   const openSubscriptionModal = (product = null) => {
@@ -544,11 +763,14 @@ export const StoreProvider = ({ children }) => {
     quantity = 1,
     frequency = 'Daily',
     deliveryTime = '06:30 AM',
-    address = ''
+    address = '',
+    selectedVariant = null
   }) => {
     if (!product) return null;
     const chosenAddr = address.trim() || savedAddresses[0]?.address || 'Doorstep Delivery';
     const nextDelivery = computeNextDeliveryLabel(frequency, deliveryTime);
+    const activeUnit = selectedVariant?.unit || product.unit;
+    const activePrice = Number(selectedVariant?.price ?? product.price ?? 0);
     const newSub = {
       id: `sub-${Date.now()}`,
       customerName: userName || 'Valued Customer',
@@ -556,8 +778,8 @@ export const StoreProvider = ({ children }) => {
       productId: product.id,
       productName: product.name,
       productNameTe: product.nameTe || product.name,
-      unit: product.unit,
-      price: product.price,
+      unit: activeUnit,
+      price: activePrice,
       quantity,
       frequency,
       deliveryTime,
@@ -567,44 +789,162 @@ export const StoreProvider = ({ children }) => {
       createdAt: new Date().toISOString()
     };
 
-    setSubscriptions((prev) => [newSub, ...prev]);
-
     if (isSupabaseConfigured) {
-      await createSubscriptionInSupabase(newSub, clientToken).catch(() => {});
+      const saved = await createSubscriptionInSupabase(newSub, clientToken).catch(() => null);
+      if (!saved) return null;
+      const mapped = mapSubscriptionRow(saved) || newSub;
+      setSubscriptions((prev) => [mapped, ...prev.filter((s) => s.id !== mapped.id)]);
+      return mapped;
     }
 
+    setSubscriptions((prev) => [newSub, ...prev]);
     return newSub;
   };
 
   const toggleSubscriptionStatus = async (subId) => {
-    let targetStatus = 'Active';
+    const previousSubscriptions = subscriptions;
+    const target = subscriptions.find((s) => s.id === subId);
+    if (!target) return false;
+    const targetStatus = target.status === 'Active' ? 'Paused' : 'Active';
+
     setSubscriptions((prev) =>
-      prev.map((s) => {
-        if (s.id === subId) {
-          targetStatus = s.status === 'Active' ? 'Paused' : 'Active';
-          return { ...s, status: targetStatus };
-        }
-        return s;
-      })
+      prev.map((s) => (s.id === subId ? { ...s, status: targetStatus } : s))
     );
     if (isSupabaseConfigured) {
-      if (isManagementUser) {
-        await updateSubscriptionStatusByAdminInSupabase(subId, targetStatus).catch(() => {});
-      } else {
-        await updateSubscriptionStatusInSupabase(subId, clientToken, targetStatus).catch(() => {});
+      const ok = isManagementUser
+        ? await updateSubscriptionStatusByAdminInSupabase(subId, targetStatus)
+        : await updateSubscriptionStatusInSupabase(subId, clientToken, targetStatus);
+      if (!ok) {
+        setSubscriptions(previousSubscriptions);
+        return false;
       }
     }
+    return true;
   };
 
   const cancelSubscription = async (subId) => {
+    const previousSubscriptions = subscriptions;
     setSubscriptions((prev) => prev.filter((s) => s.id !== subId));
     if (isSupabaseConfigured) {
-      if (isManagementUser) {
-        await deleteSubscriptionByAdminInSupabase(subId).catch(() => {});
-      } else {
-        await deleteSubscriptionInSupabase(subId, clientToken).catch(() => {});
+      const ok = isManagementUser
+        ? await deleteSubscriptionByAdminInSupabase(subId)
+        : await deleteSubscriptionInSupabase(subId, clientToken);
+      if (!ok) {
+        setSubscriptions(previousSubscriptions);
+        return false;
       }
     }
+    return true;
+  };
+
+  const toggleSubscriptionSkipDate = async (subId, dateIso) => {
+    if (!subId || !dateIso) return false;
+    const previousSubscriptions = subscriptions;
+    setSubscriptions((prev) =>
+      prev.map((s) => {
+        if (s.id !== subId) return s;
+        const curr = Array.isArray(s.skippedDates) ? s.skippedDates : [];
+        const exists = curr.includes(dateIso);
+        return {
+          ...s,
+          skippedDates: exists ? curr.filter((d) => d !== dateIso) : [...curr, dateIso]
+        };
+      })
+    );
+
+    if (isSupabaseConfigured) {
+      const updated = await toggleSubscriptionSkipDateInSupabase(subId, clientToken, dateIso);
+      if (!updated) {
+        setSubscriptions(previousSubscriptions);
+        return false;
+      }
+      const mapped = mapSubscriptionRow(updated);
+      if (mapped) {
+        setSubscriptions((prev) => prev.map((s) => (s.id === subId ? mapped : s)));
+      }
+    }
+    return true;
+  };
+
+  const dispatchDueMorningSubscriptions = async (targetDateIso) => {
+    const { dueSubscriptions } = buildDueMorningSubscriptions(subscriptions, targetDateIso);
+    if (dueSubscriptions.length === 0) {
+      return { success: false, count: 0, message: 'No active non-skipped subscriptions are due for this date.' };
+    }
+
+    const createdOrders = [];
+    const dispatchedSubIds = [];
+    const failedMessages = [];
+
+    for (const sub of dueSubscriptions) {
+      const prod = productsRef.current.find((p) => p.id === sub.productId);
+      const variants = getProductVariants(prod);
+      const matchingVar = variants.find((v) => v.unit === sub.unit) || variants[0];
+      const qty = Math.max(1, Number(sub.quantity) || 1);
+
+      if (isSupabaseConfigured) {
+        if (!matchingVar?.variantId) {
+          failedMessages.push(`${sub.productName}: missing DB variant`);
+          continue;
+        }
+        const { order: secureOrder, error } = await createSecureOrderInSupabase({
+          customerName: sub.customerName || 'Morning Pass Member',
+          phone: sub.phone || '0000000000',
+          address: sub.address || 'Morning Doorstep Pass',
+          pincode: '',
+          deliveryType: 'Normal',
+          paymentMethod: 'Cash on Delivery (COD)',
+          upiRef: '',
+          items: [{ productId: sub.productId, variantId: matchingVar.variantId, quantity: qty }],
+          appliedCoupon: null
+        });
+        if (!secureOrder) {
+          failedMessages.push(`${sub.productName}: ${error || 'failed'}`);
+          continue;
+        }
+        const mapped = mapOrderRow(secureOrder, productsRef.current);
+        if (mapped) {
+          createdOrders.push(mapped);
+          dispatchedSubIds.push(sub.id);
+        }
+      } else {
+        const localOrd = buildOfflineMorningPassOrder(sub, prod, qty, productsRef.current);
+        createdOrders.push(localOrd);
+        dispatchedSubIds.push(sub.id);
+      }
+    }
+
+    if (createdOrders.length > 0) {
+      setOrders((prev) => {
+        const updated = [...createdOrders, ...prev];
+        writeLocalJson('nissi_orders_v1', updated);
+        return updated;
+      });
+      setSubscriptions((prev) =>
+        prev.map((s) => (dispatchedSubIds.includes(s.id) ? { ...s, lastDispatchedDate: targetDateIso } : s))
+      );
+      if (isSupabaseConfigured) {
+        await markSubscriptionsDispatchedInSupabase(dispatchedSubIds, targetDateIso);
+        refreshProductsAndVariants();
+      }
+    }
+
+    if (createdOrders.length === 0) {
+      return {
+        success: false,
+        count: 0,
+        message: failedMessages[0] || 'Could not dispatch morning orders.'
+      };
+    }
+
+    return {
+      success: true,
+      count: createdOrders.length,
+      message:
+        failedMessages.length > 0
+          ? `Dispatched ${createdOrders.length} orders; skipped ${failedMessages.length} (${failedMessages[0]}).`
+          : `Dispatched ${createdOrders.length} Morning Pass delivery order(s) for ${targetDateIso}.`
+    };
   };
 
   // Orders & Customer Tracking Tokens
@@ -644,9 +984,27 @@ export const StoreProvider = ({ children }) => {
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Coupons & Cart Totals (recomputed dynamically when cart changes)
+  // Coupons & Cart Totals (recomputed dynamically when cart or customer PIN zone changes)
   const [appliedCouponCode, setAppliedCouponCode] = useState(null);
   const [couponError, setCouponError] = useState('');
+  const [selectedDeliveryPincode, setSelectedDeliveryPincode] = useState('');
+  const [selectedDeliveryType, setSelectedDeliveryType] = useState('Normal');
+
+  const primaryAddressPinMatch = String(savedAddresses[0]?.address || '').match(/\b([1-9]\d{5})\b/);
+  const effectiveBasketPincode = selectedDeliveryPincode || primaryAddressPinMatch?.[1] || '';
+  const activeDeliveryZone = useMemo(
+    () => checkDeliveryZone(effectiveBasketPincode, deliveryZones, false),
+    [effectiveBasketPincode, deliveryZones]
+  );
+  const effectiveFreeDeliveryMin = Number(activeDeliveryZone?.freeDeliveryMin ?? MIN_ORDER_FREE_DELIVERY);
+  const canUseEmergencyForZone =
+    isStoreOpen &&
+    !isHolidayClosed &&
+    emergencyAvailable &&
+    staffAvailable &&
+    activeDeliveryZone?.emergencyEnabled !== false;
+  const effectiveSelectedDeliveryType =
+    selectedDeliveryType === 'Emergency' && canUseEmergencyForZone ? 'Emergency' : 'Normal';
 
   const {
     cartSubtotal,
@@ -656,9 +1014,13 @@ export const StoreProvider = ({ children }) => {
     discountAmount,
     discountedSubtotal,
     deliveryFee,
+    emergencyFee,
     amountNeededForFreeDelivery,
     grandTotal
-  } = useMemo(() => calculateCartTotals(cart, appliedCouponCode), [cart, appliedCouponCode]);
+  } = useMemo(
+    () => calculateCartTotals(cart, appliedCouponCode, activeDeliveryZone, effectiveSelectedDeliveryType),
+    [cart, appliedCouponCode, activeDeliveryZone, effectiveSelectedDeliveryType]
+  );
 
   const effectiveCouponError = couponError || couponDropReason || '';
 
@@ -917,6 +1279,9 @@ export const StoreProvider = ({ children }) => {
       image2D: productData.image2D?.trim() || '',
       fallbackEmoji: productData.fallbackEmoji?.trim() || '🛒',
       imageBg: productData.imageBg || '#F7F3EB',
+      costPrice: Math.max(0, Number(productData.costPrice) || 0),
+      gstRate: Math.max(0, Number(productData.gstRate) || 0),
+      hsnCode: String(productData.hsnCode || '').trim(),
       variants: cleanVariants
     };
 
@@ -957,30 +1322,53 @@ export const StoreProvider = ({ children }) => {
     }
   };
 
-  const updateProductStock = (productId, newStock) => {
+  const updateProductStock = async (productId, newStock) => {
     const parsed = parseInt(newStock, 10);
     const stockVal = Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
 
-    let savedTarget = null;
-    setProducts((prev) => {
-      const updated = prev.map((p) => {
-        if (p.id !== productId) return p;
-        const updatedVariants = Array.isArray(p.variants) && p.variants.length > 0
-          ? p.variants.map((v, idx) =>
-              idx === 0 || v.unit === p.unit ? { ...v, stock: stockVal } : v
-            )
-          : p.variants;
-        savedTarget = { ...p, stock: stockVal, variants: updatedVariants };
-        return savedTarget;
-      });
-      writeLocalJson('nissi_products_v1', updated);
-      return updated;
-    });
+    const previousProducts = products;
+    const targetProduct = products.find((p) => p.id === productId);
+    if (!targetProduct) return false;
 
-    if (savedTarget) {
-      saveProductToSupabase(savedTarget).catch(() => {});
+    const updatedVariants = Array.isArray(targetProduct.variants) && targetProduct.variants.length > 0
+      ? targetProduct.variants.map((v, idx) =>
+          idx === 0 || v.unit === targetProduct.unit ? { ...v, stock: stockVal } : v
+        )
+      : targetProduct.variants;
+    const savedTarget = { ...targetProduct, stock: stockVal, variants: updatedVariants };
+
+    const updated = products.map((p) => (p.id === productId ? savedTarget : p));
+    setProducts(updated);
+    writeLocalJson('nissi_products_v1', updated);
+
+    if (stockVal > 0 && targetProduct.stock === 0 && stockAlerts.includes(productId)) {
+      setRestockedBannerItems((prev) =>
+        prev.some((x) => x.id === productId) ? prev : [...prev, { id: productId, name: targetProduct.name }]
+      );
+      setStockAlerts((prev) => prev.filter((id) => id !== productId));
     }
+
+    if (isSupabaseConfigured) {
+      const res = await saveProductToSupabase(savedTarget);
+      if (!res?.ok) {
+        setProducts(previousProducts);
+        writeLocalJson('nissi_products_v1', previousProducts);
+        return false;
+      }
+    }
+    return true;
   };
+
+  const requestRestockAlert = async (productId) => {
+    if (!productId) return false;
+    setStockAlerts((prev) => (prev.includes(productId) ? prev : [...prev, productId]));
+    if (isSupabaseConfigured) {
+      await registerStockAlertInSupabase(productId, userPhone, clientToken).catch(() => {});
+    }
+    return true;
+  };
+
+  const dismissRestockedBanner = () => setRestockedBannerItems([]);
 
   const editProduct = async (productId, updatedData) => {
     let savedTarget = null;
@@ -1052,15 +1440,23 @@ export const StoreProvider = ({ children }) => {
   };
 
   const deleteProduct = async (productId) => {
-    setProducts((prev) => {
-      const updated = prev.filter((p) => p.id !== productId);
-      writeLocalJson('nissi_products_v1', updated);
-      return updated;
-    });
+    const previousProducts = products;
+    const previousCart = cart;
+    const updatedProducts = products.filter((p) => p.id !== productId);
+    setProducts(updatedProducts);
+    writeLocalJson('nissi_products_v1', updatedProducts);
     setCart((prev) => prev.filter((i) => i.id !== productId));
-    await deleteProductFromSupabase(productId).catch((err) =>
-      console.warn('Could not delete product from Supabase:', err)
-    );
+
+    if (isSupabaseConfigured) {
+      const ok = await deleteProductFromSupabase(productId);
+      if (!ok) {
+        setProducts(previousProducts);
+        writeLocalJson('nissi_products_v1', previousProducts);
+        setCart(previousCart);
+        return false;
+      }
+    }
+    return true;
   };
 
   const duplicateProduct = async (productId) => {
@@ -1122,30 +1518,39 @@ export const StoreProvider = ({ children }) => {
     if (!order) return { success: false, message: 'Order not found.' };
     if (order.status === 'Delivered') return { success: true, message: 'Order already delivered.' };
 
+    const previousOrders = orders;
     const doorstepRef = order.utr || createDoorstepReference();
 
-    setOrders((prev) => {
-      const updated = prev.map((ord) =>
-        ord.id === orderId
-          ? {
-              ...ord,
-              status: 'Delivered',
-              paymentStatus: 'Paid',
-              paymentMethod: ord.paymentMethod || paymentMethodCollected,
-              utr: doorstepRef,
-              deliveredAt: 'Just now',
-              paidAt: ord.paidAt || 'Just now'
-            }
-          : ord
-      );
-      writeLocalJson('nissi_orders_v1', updated);
-      return updated;
-    });
+    const updatedOrders = orders.map((ord) =>
+      ord.id === orderId
+        ? {
+            ...ord,
+            status: 'Delivered',
+            paymentStatus: 'Paid',
+            paymentMethod: ord.paymentMethod || paymentMethodCollected,
+            utr: doorstepRef,
+            deliveredAt: 'Just now',
+            paidAt: ord.paidAt || 'Just now'
+          }
+        : ord
+    );
+    setOrders(updatedOrders);
+    writeLocalJson('nissi_orders_v1', updatedOrders);
 
-    await Promise.all([
-      updateOrderStatusInSupabase(orderId, 'Delivered'),
-      updateOrderPaymentInSupabase(orderId, 'Paid', doorstepRef)
-    ]);
+    if (isSupabaseConfigured) {
+      const [statusRes, paymentOk] = await Promise.all([
+        updateOrderStatusInSupabase(orderId, 'Delivered'),
+        updateOrderPaymentInSupabase(orderId, 'Paid', doorstepRef)
+      ]);
+      if (!statusRes?.ok || !paymentOk) {
+        setOrders(previousOrders);
+        writeLocalJson('nissi_orders_v1', previousOrders);
+        return {
+          success: false,
+          message: statusRes?.error || 'Could not confirm delivery in store database. Please try again.'
+        };
+      }
+    }
 
     if (order.assignedRiderId) {
       const otherActive = orders.some(
@@ -1234,6 +1639,7 @@ export const StoreProvider = ({ children }) => {
         pincode: cleanPincode,
         deliveryType: orderData.deliveryType || 'Normal',
         paymentMethod: orderData.paymentMethod || 'Doorstep UPI Scanner',
+        upiRef: orderData.upiRef || '',
         items: secureItems,
         appliedCoupon: appliedCoupon ? appliedCoupon.code : null
       });
@@ -1278,6 +1684,7 @@ export const StoreProvider = ({ children }) => {
       setActiveOrderId(mappedOrder.id);
       clearCart();
       removeCoupon();
+      setSelectedDeliveryType('Normal');
       setActiveView('tracking');
       addSavedAddress('', formattedAddress);
 
@@ -1298,7 +1705,25 @@ export const StoreProvider = ({ children }) => {
       }
     }
 
-    const totals = calculateCartTotals(cart, appliedCouponCode);
+    const zoneCheck = checkDeliveryZone(cleanPincode, deliveryZones, enforceDeliveryZones);
+    if (!zoneCheck.allowed) {
+      return { success: false, message: zoneCheck.reason };
+    }
+    if (orderData.deliveryType === 'Emergency' && !zoneCheck.emergencyEnabled) {
+      return {
+        success: false,
+        message: `15-Minute Emergency delivery is not enabled for ${zoneCheck.areaName} (${cleanPincode}).`
+      };
+    }
+
+    const chosenDeliveryType = orderData.deliveryType === 'Emergency' ? 'Emergency' : 'Normal';
+    const totals = calculateCartTotals(cart, appliedCouponCode, zoneCheck, chosenDeliveryType);
+    const enrichedLocalItems = cart.map((c) => {
+      const prod = products.find((p) => p.id === c.id);
+      const { costPrice, gstRate, hsnCode } = getProductTaxAndCostMeta(c, prod);
+      return { ...c, productId: c.id, costPrice, gstRate, hsnCode };
+    });
+    const gstSummary = computeGstBreakdown(enrichedLocalItems, products);
     const localOrderId = `ORD-${Date.now().toString().slice(-6)}`;
     const nowIso = new Date().toISOString();
 
@@ -1308,21 +1733,27 @@ export const StoreProvider = ({ children }) => {
       phone: String(orderData.phone || userPhone || '').trim(),
       address: formattedAddress,
       pincode: cleanPincode,
-      items: cart.map((c) => ({ ...c, productId: c.id })),
+      items: enrichedLocalItems,
       subtotal: totals.cartSubtotal,
       discountAmount: totals.discountAmount,
       appliedCoupon: totals.activeCoupon?.code || null,
       deliveryFee: totals.deliveryFee,
+      emergencyFee: totals.emergencyFee,
+      gstAmount: gstSummary.totalTax,
       totalAmount: totals.grandTotal,
-      deliveryType: orderData.deliveryType || 'Normal',
+      deliveryType: chosenDeliveryType,
       status: 'Placed',
       placedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      deliveryWindow: orderData.deliveryType === 'Emergency' ? 'Within 15 Mins' : normalWindow.replace(/^Normal\s+/i, ''),
-      isEmergency: orderData.deliveryType === 'Emergency',
+      deliveryWindow:
+        chosenDeliveryType === 'Emergency'
+          ? `Within ${zoneCheck.estimatedMins} Mins`
+          : normalWindow.replace(/^Normal\s+/i, ''),
+      isEmergency: chosenDeliveryType === 'Emergency',
       paymentMethod: orderData.paymentMethod || 'Doorstep UPI Scanner',
       paymentStatus: 'Unpaid (Collect at Doorstep)',
       upiId: PAYMENT_CONFIG?.upiId || 'abicharan07@axl',
       utr: '',
+      customerUtr: '',
       paymentProof: null,
       assignedRider: null,
       createdAt: nowIso,
@@ -1365,6 +1796,7 @@ export const StoreProvider = ({ children }) => {
     setActiveOrderId(newLocalOrder.id);
     clearCart();
     removeCoupon();
+    setSelectedDeliveryType('Normal');
     setActiveView('tracking');
     addSavedAddress('', formattedAddress);
 
@@ -1378,45 +1810,70 @@ export const StoreProvider = ({ children }) => {
       fetchProductVariantsFromSupabase()
     ]);
     if (remoteProds) {
-      setProducts((prev) => {
-        const { merged } = mergeProductsWithVariants(remoteProds, remoteVars, prev);
-        writeLocalJson('nissi_products_v1', merged);
-        return merged;
-      });
+      const { merged } = mergeProductsWithVariants(remoteProds, remoteVars, productsRef.current);
+      setProducts(merged);
+      writeLocalJson('nissi_products_v1', merged);
+      setCart((prevCart) => syncCartWithCatalog(prevCart, merged));
     }
   }, []);
 
-  const updateOrderStatus = (orderId, newStatus) => {
+  const updateOrderStatus = async (orderId, newStatus) => {
+    const previousOrders = orders;
     const target = orders.find((o) => o.id === orderId);
-    const wasCancelled = target?.status === 'Cancelled';
+    if (!target) return { ok: false, error: 'Order not found.' };
+    const wasCancelled = target.status === 'Cancelled';
 
-    setOrders((prev) => {
-      const updated = prev.map((ord) =>
-        ord.id === orderId
-          ? {
-              ...ord,
-              status: newStatus,
-              deliveredAt: newStatus === 'Delivered' ? ord.deliveredAt || 'Just now' : ord.deliveredAt
-            }
-          : ord
-      );
-      writeLocalJson('nissi_orders_v1', updated);
-      return updated;
-    });
+    const optimisticOrders = orders.map((ord) =>
+      ord.id === orderId
+        ? {
+            ...ord,
+            status: newStatus,
+            deliveredAt: newStatus === 'Delivered' ? ord.deliveredAt || 'Just now' : ord.deliveredAt
+          }
+        : ord
+    );
+    setOrders(optimisticOrders);
+    writeLocalJson('nissi_orders_v1', optimisticOrders);
 
-    if (!isSupabaseConfigured && newStatus === 'Cancelled' && !wasCancelled && target?.items?.length) {
-      setProducts((prev) => {
-        const restored = restoreOrderStockInProducts(prev, target.items);
-        writeLocalJson('nissi_products_v1', restored);
-        return restored;
-      });
+    if (!isSupabaseConfigured) {
+      if (newStatus === 'Cancelled' && !wasCancelled && target.items?.length) {
+        setProducts((prev) => {
+          const restored = restoreOrderStockInProducts(prev, target.items);
+          writeLocalJson('nissi_products_v1', restored);
+          return restored;
+        });
+      } else if (wasCancelled && newStatus !== 'Cancelled' && target.items?.length) {
+        setProducts((prev) => {
+          const deducted = deductOrderStockInProducts(prev, target.items);
+          writeLocalJson('nissi_products_v1', deducted);
+          return deducted;
+        });
+      }
+      return { ok: true, error: null };
     }
 
-    updateOrderStatusInSupabase(orderId, newStatus).then((ok) => {
-      if (ok && newStatus === 'Cancelled' && !wasCancelled) {
-        refreshProductsAndVariants();
+    const res = await updateOrderStatusInSupabase(orderId, newStatus);
+    if (!res?.ok) {
+      setOrders(previousOrders);
+      writeLocalJson('nissi_orders_v1', previousOrders);
+      return { ok: false, error: res?.error || 'Could not update order status.' };
+    }
+
+    if (res.order) {
+      const mapped = mapOrderRow(res.order, productsRef.current);
+      if (mapped) {
+        setOrders((prev) => {
+          const synced = prev.map((o) => (o.id === orderId ? mapped : o));
+          writeLocalJson('nissi_orders_v1', synced);
+          return synced;
+        });
       }
-    });
+    }
+
+    if ((newStatus === 'Cancelled' && !wasCancelled) || (wasCancelled && newStatus !== 'Cancelled')) {
+      refreshProductsAndVariants();
+    }
+    return { ok: true, error: null };
   };
 
   const cancelOrder = async (orderId) => {
@@ -1427,8 +1884,8 @@ export const StoreProvider = ({ children }) => {
     }
 
     if (isAdminOrStaff) {
-      updateOrderStatus(orderId, 'Cancelled');
-      return { success: true };
+      const res = await updateOrderStatus(orderId, 'Cancelled');
+      return res?.ok ? { success: true } : { success: false, message: res?.error || 'Could not cancel order.' };
     }
 
     if (isSupabaseConfigured) {
@@ -1509,56 +1966,66 @@ export const StoreProvider = ({ children }) => {
     return { addedCount, skippedItems };
   };
 
-  const updateOrderPaymentStatus = (orderId, newStatus, newUtr = '') => {
-    setOrders((prev) => {
-      const updated = prev.map((ord) => {
-        if (ord.id === orderId) {
-          return {
+  const updateOrderPaymentStatus = async (orderId, newStatus, newUtr = '') => {
+    const previousOrders = orders;
+    const updatedOrders = orders.map((ord) =>
+      ord.id === orderId
+        ? {
             ...ord,
             paymentStatus: newStatus,
             utr: newUtr || ord.utr,
             paidAt: newStatus === 'Paid' ? ord.paidAt || 'Just now' : ord.paidAt
-          };
-        }
-        return ord;
-      });
-      writeLocalJson('nissi_orders_v1', updated);
-      return updated;
-    });
+          }
+        : ord
+    );
+    setOrders(updatedOrders);
+    writeLocalJson('nissi_orders_v1', updatedOrders);
 
-    updateOrderPaymentInSupabase(orderId, newStatus, newUtr);
+    if (isSupabaseConfigured) {
+      const ok = await updateOrderPaymentInSupabase(orderId, newStatus, newUtr);
+      if (!ok) {
+        setOrders(previousOrders);
+        writeLocalJson('nissi_orders_v1', previousOrders);
+        return false;
+      }
+    }
+    return true;
   };
 
   const assignOrderToRider = async (orderId, riderId) => {
     const rider = riders.find((r) => r.id === riderId);
-    if (!rider) return false;
+    const targetOrder = orders.find((o) => o.id === orderId);
+    if (!rider || !targetOrder) return false;
+
+    const previousOrders = orders;
     const riderLabel = rider.phone ? `${rider.name} (${rider.phone})` : rider.name;
 
-    setOrders((prev) => {
-      const updated = prev.map((ord) =>
-        ord.id === orderId
-          ? {
-              ...ord,
-              assignedRiderId: rider.id,
-              assignedRider: riderLabel,
-              status: ord.status === 'Placed' ? 'Confirmed' : ord.status
-            }
-          : ord
-      );
-      writeLocalJson('nissi_orders_v1', updated);
-      return updated;
-    });
+    const optimisticOrders = orders.map((ord) =>
+      ord.id === orderId
+        ? {
+            ...ord,
+            assignedRiderId: rider.id,
+            assignedRider: riderLabel,
+            status: ord.status === 'Placed' ? 'Confirmed' : ord.status
+          }
+        : ord
+    );
+    setOrders(optimisticOrders);
+    writeLocalJson('nissi_orders_v1', optimisticOrders);
 
     if (isSupabaseConfigured) {
-      const updatedRow = await assignOrderToRiderInSupabase(orderId, rider);
-      if (updatedRow) {
-        const mapped = mapOrderRow(updatedRow, products);
-        setOrders((prev) => {
-          const updated = prev.map((o) => (o.id === orderId ? mapped : o));
-          writeLocalJson('nissi_orders_v1', updated);
-          return updated;
-        });
+      const updatedRow = await assignOrderToRiderInSupabase(orderId, rider, targetOrder.status);
+      if (!updatedRow) {
+        setOrders(previousOrders);
+        writeLocalJson('nissi_orders_v1', previousOrders);
+        return false;
       }
+      const mapped = mapOrderRow(updatedRow, products);
+      setOrders((prev) => {
+        const updated = prev.map((o) => (o.id === orderId ? mapped : o));
+        writeLocalJson('nissi_orders_v1', updated);
+        return updated;
+      });
       fetchRidersFromSupabase().then((list) => {
         if (Array.isArray(list)) setRiders(list);
       });
@@ -1567,10 +2034,67 @@ export const StoreProvider = ({ children }) => {
   };
 
   const updateRiderAvailability = async (riderId, status) => {
+    const previousRiders = riders;
     setRiders((prev) => prev.map((r) => (r.id === riderId ? { ...r, status } : r)));
     if (isSupabaseConfigured) {
-      return updateRiderStatusInSupabase(riderId, status);
+      const ok = await updateRiderStatusInSupabase(riderId, status);
+      if (!ok) {
+        setRiders(previousRiders);
+        return false;
+      }
     }
+    return true;
+  };
+
+  const settleRiderCollection = async (group, notes = '') => {
+    if (!group?.orderIds?.length) return false;
+    const nowIso = new Date().toISOString();
+
+    if (isSupabaseConfigured) {
+      const settlement = await settleRiderOrdersInSupabase({
+        riderId: group.riderId,
+        riderName: group.riderName,
+        orderIds: group.orderIds,
+        cashAmount: group.cashAmount,
+        upiAmount: group.upiAmount,
+        cardAmount: group.cardAmount,
+        notes
+      });
+      if (!settlement) return false;
+
+      setRiderSettlements((prev) => [settlement, ...prev]);
+      setOrders((prev) => {
+        const updated = prev.map((o) =>
+          group.orderIds.includes(o.id)
+            ? { ...o, settlementBatchId: settlement.id, settledAt: nowIso }
+            : o
+        );
+        writeLocalJson('nissi_orders_v1', updated);
+        return updated;
+      });
+      return true;
+    }
+
+    const batchId = `SET-${Date.now().toString().slice(-6)}`;
+    const localBatch = {
+      id: batchId,
+      riderId: group.riderId || null,
+      riderName: group.riderName,
+      cashAmount: group.cashAmount,
+      upiAmount: group.upiAmount,
+      cardAmount: group.cardAmount,
+      orderIds: group.orderIds,
+      notes,
+      createdAt: nowIso
+    };
+    setRiderSettlements((prev) => [localBatch, ...prev]);
+    setOrders((prev) => {
+      const updated = prev.map((o) =>
+        group.orderIds.includes(o.id) ? { ...o, settlementBatchId: batchId, settledAt: nowIso } : o
+      );
+      writeLocalJson('nissi_orders_v1', updated);
+      return updated;
+    });
     return true;
   };
 
@@ -1581,18 +2105,25 @@ export const StoreProvider = ({ children }) => {
     Promise.all([fetchProductsFromSupabase(), fetchProductVariantsFromSupabase()]).then(
       ([remoteProducts, remoteVariants]) => {
         if (remoteProducts && remoteProducts.length > 0) {
-          setProducts((prev) => {
-            const { merged, localOnly } = mergeProductsWithVariants(
-              remoteProducts,
-              remoteVariants,
-              prev
-            );
-            localOnly.forEach((localProd) => {
-              saveProductToSupabase(localProd).catch(() => {});
-            });
-            writeLocalJson('nissi_products_v1', merged);
-            return merged;
+          const { merged, localOnly } = mergeProductsWithVariants(
+            remoteProducts,
+            remoteVariants,
+            productsRef.current
+          );
+          localOnly.forEach((localProd) => {
+            saveProductToSupabase(localProd).catch(() => {});
           });
+          setProducts(merged);
+          writeLocalJson('nissi_products_v1', merged);
+          setCart((prevCart) => syncCartWithCatalog(prevCart, merged));
+          const activeAlerts = stockAlertsRef.current;
+          const newlyAvailable = merged.filter((p) => activeAlerts.includes(p.id) && p.stock > 0);
+          if (newlyAvailable.length > 0) {
+            setRestockedBannerItems(newlyAvailable.map((n) => ({ id: n.id, name: n.name })));
+            setStockAlerts((currAlerts) =>
+              currAlerts.filter((id) => !newlyAvailable.some((n) => n.id === id))
+            );
+          }
         }
       }
     );
@@ -1600,11 +2131,9 @@ export const StoreProvider = ({ children }) => {
     const unsubscribeProducts = subscribeToProducts((payload) => {
       if (payload?.eventType === 'DELETE' && payload?.old?.id) {
         const deletedId = String(payload.old.id);
-        setProducts((prev) => {
-          const updated = prev.filter((p) => p.id !== deletedId);
-          writeLocalJson('nissi_products_v1', updated);
-          return updated;
-        });
+        const updated = productsRef.current.filter((p) => p.id !== deletedId);
+        setProducts(updated);
+        writeLocalJson('nissi_products_v1', updated);
         setCart((prev) => prev.filter((i) => i.id !== deletedId));
         return;
       }
@@ -1625,28 +2154,38 @@ export const StoreProvider = ({ children }) => {
           description: row.description || '',
           image2D: row.image_2d || row.image2D || '',
           fallbackEmoji: row.fallback_emoji || row.fallbackEmoji || '🛒',
-          imageBg: row.image_bg || row.imageBg || '#F5F5F0'
+          imageBg: row.image_bg || row.imageBg || '#F5F5F0',
+          costPrice: Number(row.cost_price ?? row.costPrice ?? 0),
+          gstRate: Number(row.gst_rate ?? row.gstRate ?? 0),
+          hsnCode: row.hsn_code || row.hsnCode || ''
         };
 
-        setProducts((prev) => {
-          const exists = prev.some((p) => p.id === mappedProd.id);
-          const updated = exists
-            ? prev.map((p) => (p.id === mappedProd.id ? { ...p, ...mappedProd } : p))
-            : [mappedProd, ...prev];
-          writeLocalJson('nissi_products_v1', updated);
-          return updated;
-        });
+        const currProducts = productsRef.current;
+        const exists = currProducts.some((p) => p.id === mappedProd.id);
+        const updated = exists
+          ? currProducts.map((p) => (p.id === mappedProd.id ? { ...p, ...mappedProd } : p))
+          : [mappedProd, ...currProducts];
+        setProducts(updated);
+        writeLocalJson('nissi_products_v1', updated);
+        setCart((prevCart) => syncCartWithCatalog(prevCart, updated));
+        if (mappedProd.stock > 0 && stockAlertsRef.current.includes(mappedProd.id)) {
+          setRestockedBannerItems((prevBanner) =>
+            prevBanner.some((x) => x.id === mappedProd.id)
+              ? prevBanner
+              : [...prevBanner, { id: mappedProd.id, name: mappedProd.name }]
+          );
+          setStockAlerts((currAlerts) => currAlerts.filter((id) => id !== mappedProd.id));
+        }
       }
     });
 
     const unsubscribeVariants = subscribeToProductVariants(() => {
       fetchProductVariantsFromSupabase().then((remoteVariants) => {
         if (!Array.isArray(remoteVariants)) return;
-        setProducts((prev) => {
-          const { merged } = mergeProductsWithVariants(prev, remoteVariants, []);
-          writeLocalJson('nissi_products_v1', merged);
-          return merged;
-        });
+        const { merged } = mergeProductsWithVariants(productsRef.current, remoteVariants, []);
+        setProducts(merged);
+        writeLocalJson('nissi_products_v1', merged);
+        setCart((prevCart) => syncCartWithCatalog(prevCart, merged));
       });
     });
 
@@ -1655,11 +2194,6 @@ export const StoreProvider = ({ children }) => {
       unsubscribeVariants();
     };
   }, []);
-
-  const productsRef = useRef(products);
-  useEffect(() => {
-    productsRef.current = products;
-  }, [products]);
 
   const refreshCustomerOrders = useCallback(async () => {
     if (!isSupabaseConfigured || isAdminOrStaff || customerOrderTokens.length === 0) return false;
@@ -1674,6 +2208,29 @@ export const StoreProvider = ({ children }) => {
     }
     return false;
   }, [isAdminOrStaff, customerOrderTokens]);
+
+  const fetchOrderEvents = useCallback(
+    async (orderId) => {
+      if (!orderId) return [];
+      const target = orders.find((o) => o.id === orderId);
+      const tokenEntry = customerOrderTokens.find((t) => t.id === orderId);
+      const token = target?.customerAccessToken || tokenEntry?.token || null;
+      if (isSupabaseConfigured && (isAdminOrStaff || token)) {
+        const events = await fetchOrderEventsFromSupabase(orderId, token, isAdminOrStaff);
+        if (events.length > 0) return events;
+      }
+      if (!target) return [];
+      return [
+        {
+          id: `${orderId}-placed`,
+          eventType: 'order_placed',
+          note: `Order #${orderId} placed (${target.status})`,
+          createdAt: target.createdAt || new Date().toISOString()
+        }
+      ];
+    },
+    [orders, customerOrderTokens, isAdminOrStaff]
+  );
 
   const hasPendingCustomerOrders = orders.some(
     (o) => o.status !== 'Delivered' && o.status !== 'Cancelled'
@@ -1694,6 +2251,10 @@ export const StoreProvider = ({ children }) => {
 
       fetchRidersFromSupabase().then((list) => {
         if (Array.isArray(list)) setRiders(list);
+      });
+
+      fetchRiderSettlementsFromSupabase().then((list) => {
+        if (Array.isArray(list)) setRiderSettlements(list);
       });
 
       const unsubscribeOrders = subscribeToOrders((payload) => {
@@ -1720,8 +2281,24 @@ export const StoreProvider = ({ children }) => {
         }
       });
 
+      const unsubscribeRiderProfiles = isManagementUser
+        ? subscribeToRiderProfiles(() => {
+            fetchRidersFromSupabase().then((list) => {
+              if (Array.isArray(list)) setRiders(list);
+            });
+          })
+        : () => {};
+
+      const unsubscribeSettlements = subscribeToRiderSettlements(() => {
+        fetchRiderSettlementsFromSupabase().then((list) => {
+          if (Array.isArray(list)) setRiderSettlements(list);
+        });
+      });
+
       return () => {
         unsubscribeOrders();
+        unsubscribeRiderProfiles();
+        unsubscribeSettlements();
       };
     }
 
@@ -1737,7 +2314,7 @@ export const StoreProvider = ({ children }) => {
     }
 
     return undefined;
-  }, [isAdminOrStaff, customerOrderTokens, activeView, hasPendingCustomerOrders, refreshCustomerOrders]);
+  }, [isAdminOrStaff, isManagementUser, customerOrderTokens, activeView, hasPendingCustomerOrders, refreshCustomerOrders]);
 
   const activeOrder = orders.find((o) => o.id === activeOrderId) || orders[0] || null;
 
@@ -1804,7 +2381,13 @@ export const StoreProvider = ({ children }) => {
         cartSubtotal,
         cartItemCount,
         deliveryFee,
-        MIN_ORDER_FREE_DELIVERY,
+        emergencyFee,
+        EMERGENCY_DELIVERY_FEE,
+        selectedDeliveryType: effectiveSelectedDeliveryType,
+        setSelectedDeliveryType,
+        MIN_ORDER_FREE_DELIVERY: effectiveFreeDeliveryMin,
+        selectedDeliveryPincode,
+        setSelectedDeliveryPincode,
         amountNeededForFreeDelivery,
         grandTotal,
         appliedCoupon,
@@ -1854,6 +2437,20 @@ export const StoreProvider = ({ children }) => {
         addSubscription,
         toggleSubscriptionStatus,
         cancelSubscription,
+        toggleSubscriptionSkipDate,
+        dispatchDueMorningSubscriptions,
+        deliveryZones,
+        enforceDeliveryZones,
+        saveDeliveryZone,
+        deleteDeliveryZone,
+        stockAlerts,
+        requestRestockAlert,
+        restockedBannerItems,
+        dismissRestockedBanner,
+        riderSettlements,
+        settleRiderCollection,
+        fetchOrderEvents,
+        uploadProductImage: uploadProductImageToSupabase,
         isManagerMode,
         toggleManagerMode,
         isQuickAddOpen,

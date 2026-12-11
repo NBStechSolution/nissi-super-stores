@@ -28,7 +28,9 @@ import {
   Calendar,
   Smartphone,
   Pause,
-  Play
+  Play,
+  MapPin,
+  Banknote
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -44,7 +46,15 @@ import {
 import { useStore } from '../context/StoreContext';
 import { compressImage } from '../utils/imageCompressor';
 import { CATEGORIES } from '../data/mockData';
-import { buildOrdersCsv, computeSalesAnalytics } from '../utils/storeHelpers';
+import {
+  buildOrdersCsv,
+  computeSalesAnalytics,
+  computeGstBreakdown,
+  buildDueMorningSubscriptions,
+  computeRiderCollectionSummary,
+  toLocalDateIso
+} from '../utils/storeHelpers';
+import EmergencySlaBadge from './EmergencySlaBadge';
 
 const QUICK_UNITS = ['1 kg', '500 g', '250 g', '100 g', '1 L', '500 ml', '1 Pack', '1 Pc', '6 Pcs'];
 
@@ -83,6 +93,14 @@ export default function AdminDashboard() {
     updateUtilityTransactionStatus,
     updateOrderStatus,
     updateOrderPaymentStatus,
+    deliveryZones,
+    enforceDeliveryZones,
+    saveDeliveryZone,
+    deleteDeliveryZone,
+    dispatchDueMorningSubscriptions,
+    riderSettlements,
+    settleRiderCollection,
+    uploadProductImage,
     setActiveView,
     setSelectedCategory
   } = useStore();
@@ -103,7 +121,32 @@ export default function AdminDashboard() {
   const [draftNormalWindow, setDraftNormalWindow] = useState(null);
   const [isSubmittingProduct, setIsSubmittingProduct] = useState(false);
   const [updatingUtilityId, setUpdatingUtilityId] = useState(null);
+  const [adminAlert, setAdminAlert] = useState(null);
+  const [draftHolidayReason, setDraftHolidayReason] = useState(null);
+  const [failedThumbIds, setFailedThumbIds] = useState({});
+  const [isDispatchingSubs, setIsDispatchingSubs] = useState(false);
+  const [settlingKey, setSettlingKey] = useState(null);
+  const [zoneForm, setZoneForm] = useState({
+    pincode: '',
+    areaName: '',
+    deliveryFee: '10',
+    freeDeliveryMin: '199',
+    estimatedMins: '15',
+    emergencyEnabled: true
+  });
 
+  const tomorrowDateObj = new Date();
+  tomorrowDateObj.setDate(tomorrowDateObj.getDate() + 1);
+  const tomorrowIso = toLocalDateIso(tomorrowDateObj);
+
+  const showAdminAlert = (type, message) => {
+    setAdminAlert({ type, message });
+    setTimeout(() => {
+      setAdminAlert((curr) => (curr?.message === message ? null : curr));
+    }, 4500);
+  };
+
+  const holidayReasonInput = draftHolidayReason ?? (holidayReason || '');
   const announcementText = draftAnnouncementText ?? (storeAnnouncement?.text || '');
   const normalWindowInput = draftNormalWindow ?? (normalWindow || 'Normal 2:15–5:15 PM');
 
@@ -116,6 +159,9 @@ export default function AdminDashboard() {
     category: 'grocery',
     price: '',
     mrp: '',
+    costPrice: '',
+    gstRate: '0',
+    hsnCode: '',
     unit: '1 kg',
     stock: '25',
     lowStockThreshold: '5',
@@ -140,7 +186,10 @@ export default function AdminDashboard() {
 
     try {
       const compressed = await compressImage(file, 600, 600, 0.82);
-      setFormData((prev) => ({ ...prev, image2D: compressed }));
+      const uploadedUrl = uploadProductImage
+        ? await uploadProductImage(compressed, formData.name || editingProduct?.id || 'product')
+        : null;
+      setFormData((prev) => ({ ...prev, image2D: uploadedUrl || compressed }));
       setFormError('');
     } catch (err) {
       setFormError('Could not process image file.');
@@ -166,6 +215,10 @@ export default function AdminDashboard() {
       setFormError('MRP cannot be lower than the selling price.');
       return;
     }
+    const costNum = parseFloat(formData.costPrice);
+    const parsedCostPrice = Number.isFinite(costNum) && costNum >= 0 ? costNum : 0;
+    const gstNum = parseFloat(formData.gstRate);
+    const parsedGstRate = Number.isFinite(gstNum) && gstNum >= 0 ? gstNum : 0;
 
     const extraVariants = Array.isArray(formData.variants)
       ? formData.variants
@@ -196,6 +249,9 @@ export default function AdminDashboard() {
           ...formData,
           price: priceNum,
           mrp: mrpNum,
+          costPrice: parsedCostPrice,
+          gstRate: parsedGstRate,
+          hsnCode: String(formData.hsnCode || '').trim(),
           stock: parseInt(formData.stock, 10) || 0,
           lowStockThreshold: parseInt(formData.lowStockThreshold, 10) || 5,
           variants: combinedVariants
@@ -212,6 +268,9 @@ export default function AdminDashboard() {
           ...formData,
           price: priceNum,
           mrp: mrpNum,
+          costPrice: parsedCostPrice,
+          gstRate: parsedGstRate,
+          hsnCode: String(formData.hsnCode || '').trim(),
           stock: parseInt(formData.stock, 10) || 0,
           lowStockThreshold: parseInt(formData.lowStockThreshold, 10) || 5,
           variants: combinedVariants
@@ -255,6 +314,9 @@ export default function AdminDashboard() {
       category: p.category || 'grocery',
       price: String(p.price ?? ''),
       mrp: String(p.mrp ?? p.price ?? ''),
+      costPrice: p.costPrice ? String(p.costPrice) : '',
+      gstRate: String(p.gstRate ?? 0),
+      hsnCode: p.hsnCode || '',
       unit: primaryUnit,
       stock: String(p.stock ?? 20),
       lowStockThreshold: String(p.lowStockThreshold ?? 5),
@@ -265,6 +327,15 @@ export default function AdminDashboard() {
       variants: extraVariants
     });
     setImageInputTab(p.image2D?.startsWith('data:') || !p.image2D ? 'upload' : 'url');
+    setFormError('');
+    setIsAddProductOpen(true);
+  };
+
+  const handleOpenAddModal = () => {
+    setEditingProduct(null);
+    setFormData(initialFormState);
+    setFormError('');
+    setImageInputTab('upload');
     setIsAddProductOpen(true);
   };
 
@@ -276,7 +347,10 @@ export default function AdminDashboard() {
   ).length;
   const lowStockCount = products.filter((p) => !p.isUtility && p.stock <= p.lowStockThreshold).length;
   const emergencyOrdersCount = orders.filter((o) => o.isEmergency).length;
-  const salesTrendData = computeSalesAnalytics(orders);
+  const salesTrendData = computeSalesAnalytics(orders, products);
+  const totalProfit = Math.round(salesTrendData.reduce((sum, pt) => sum + Number(pt.profit || 0), 0));
+  const morningDispatchPlan = buildDueMorningSubscriptions(subscriptions, tomorrowIso);
+  const unsettledCollections = computeRiderCollectionSummary(orders, riders);
   const pendingUtilitiesCount = (utilityTransactions || []).filter(
     (t) => t.status !== 'Completed' && t.status !== 'Failed'
   ).length;
@@ -360,11 +434,7 @@ export default function AdminDashboard() {
         {/* Store Master Switches & Quick Actions */}
         <div className="flex flex-wrap items-center gap-2.5">
           <button
-            onClick={() => {
-              setEditingProduct(null);
-              setFormData(initialFormState);
-              setIsAddProductOpen(true);
-            }}
+            onClick={handleOpenAddModal}
             className="px-3.5 py-2 bg-saffron-gradient text-ink border border-saffron-base/60 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm hover:brightness-105 transition-all cursor-pointer"
           >
             <Plus className="w-4 h-4 stroke-[2.5]" />
@@ -398,7 +468,7 @@ export default function AdminDashboard() {
 
               if (!saved) {
                 setIsStoreOpen(!nextValue);
-                alert('Unable to update store status. Please try again.');
+                showAdminAlert('error', 'Unable to update store status. Please try again.');
               }
             }}
             className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition-all flex items-center gap-2 ${
@@ -422,7 +492,7 @@ export default function AdminDashboard() {
 
               if (!saved) {
                 setEmergencyAvailable(!nextValue);
-                alert('Unable to update emergency availability. Please try again.');
+                showAdminAlert('error', 'Unable to update emergency availability. Please try again.');
               }
             }}
             className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition-all flex items-center gap-2 ${
@@ -443,7 +513,11 @@ export default function AdminDashboard() {
           <div className="flex items-center gap-3">
             <span className="p-2 bg-paper/20 rounded-xl text-lg">🎉</span>
             <div>
-              <p className="font-bold text-sm">Product Added & Synced to Live Website!</p>
+              <p className="font-bold text-sm">
+                {productAddedToast.isEdit
+                  ? 'Product Updated & Synced to Live Website!'
+                  : 'Product Added & Synced to Live Website!'}
+              </p>
               <p className="text-paper/85 text-xs font-normal">
                 "{productAddedToast.name}" is now live in the store catalog (₹{productAddedToast.price}). Customers can order it immediately.
               </p>
@@ -474,6 +548,28 @@ export default function AdminDashboard() {
         <div className="p-3 bg-forest/10 border border-forest/30 text-forest rounded-xl text-xs font-bold flex items-center gap-2 animate-fade-in">
           <CheckCircle2 className="w-4 h-4" />
           <span>Orders ledger exported and downloaded as CSV!</span>
+        </div>
+      )}
+
+      {adminAlert && (
+        <div
+          className={`p-3 rounded-xl text-xs font-bold flex items-center justify-between gap-2 animate-fade-in border ${
+            adminAlert.type === 'error'
+              ? 'bg-kumkum/10 border-kumkum/30 text-kumkum'
+              : 'bg-forest/10 border-forest/30 text-forest'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {adminAlert.type === 'error' ? <AlertTriangle className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
+            <span>{adminAlert.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setAdminAlert(null)}
+            className="p-1 hover:bg-ink/10 rounded-lg cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -528,7 +624,7 @@ export default function AdminDashboard() {
             <span className="text-xs text-ink-soft font-medium block mb-1">Today's Revenue</span>
             <span className="font-serif font-bold text-2xl text-forest">₹{totalRevenue}</span>
             <span className="text-[11px] text-forest font-semibold block mt-1">
-              ₹199 Min Free Delivery Rule
+              Est. Gross Profit: ₹{totalProfit}
             </span>
           </div>
           <div className="p-3 bg-forest text-paper rounded-2xl">
@@ -643,6 +739,23 @@ export default function AdminDashboard() {
               {pendingUtilitiesCount > 0 && (
                 <span className="ml-auto bg-saffron-base text-ink px-2 py-0.5 rounded-full text-[10px] font-bold">
                   {pendingUtilitiesCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              onClick={() => setActiveTab('settlements')}
+              className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-xs font-semibold transition-all ${
+                activeTab === 'settlements'
+                  ? 'bg-forest text-paper shadow-sm'
+                  : 'text-ink-soft hover:bg-paper'
+              }`}
+            >
+              <Banknote className="w-4 h-4" />
+              <span>Cash & UPI Settlements</span>
+              {unsettledCollections.length > 0 && (
+                <span className="ml-auto bg-forest/15 text-forest px-2 py-0.5 rounded-full text-[10px] font-bold">
+                  {unsettledCollections.length}
                 </span>
               )}
             </button>
@@ -762,9 +875,19 @@ export default function AdminDashboard() {
                         </td>
                         <td className="p-3">
                           {ord.isEmergency ? (
-                            <span className="px-2 py-0.5 bg-kumkum text-paper rounded-full text-[10px] font-bold inline-flex items-center gap-1">
-                              <Zap className="w-3 h-3 fill-paper" /> Emergency
-                            </span>
+                            <div className="space-y-1">
+                              <span className="px-2 py-0.5 bg-kumkum text-paper rounded-full text-[10px] font-bold inline-flex items-center gap-1">
+                                <Zap className="w-3 h-3 fill-paper" /> Emergency
+                              </span>
+                              <div>
+                                <EmergencySlaBadge
+                                  isEmergency={ord.isEmergency}
+                                  status={ord.status}
+                                  createdAt={ord.createdAt}
+                                  compact
+                                />
+                              </div>
+                            </div>
                           ) : (
                             <span className="px-2 py-0.5 bg-forest/10 text-forest rounded-full text-[10px] font-semibold">
                               Normal
@@ -786,7 +909,12 @@ export default function AdminDashboard() {
                               </span>
                             ) : (
                               <button
-                                onClick={() => updateOrderPaymentStatus(ord.id, 'Paid')}
+                                onClick={async () => {
+                                  const ok = await updateOrderPaymentStatus(ord.id, 'Paid');
+                                  if (!ok) {
+                                    showAdminAlert('error', `Could not mark order #${ord.id} as Paid.`);
+                                  }
+                                }}
                                 className="inline-flex items-center gap-1 text-[10px] font-bold text-ink bg-saffron-base/30 hover:bg-saffron-base/50 px-2 py-0.5 rounded-full transition-colors cursor-pointer"
                                 title="Click to mark payment as collected"
                               >
@@ -800,7 +928,13 @@ export default function AdminDashboard() {
                           {riders.length > 0 ? (
                             <select
                               value={ord.assignedRiderId || ''}
-                              onChange={(e) => e.target.value && assignOrderToRider(ord.id, e.target.value)}
+                              onChange={async (e) => {
+                                if (!e.target.value) return;
+                                const ok = await assignOrderToRider(ord.id, e.target.value);
+                                if (!ok) {
+                                  showAdminAlert('error', `Unable to assign rider to order #${ord.id}.`);
+                                }
+                              }}
                               className="p-1.5 bg-paper rounded-lg border border-hairline text-[11px] font-medium max-w-[130px] focus:outline-none"
                             >
                               <option value="">{ord.assignedRider || 'Assign Rider'}</option>
@@ -825,7 +959,12 @@ export default function AdminDashboard() {
                           <div className="flex items-center gap-2">
                             <select
                               value={ord.status}
-                              onChange={(e) => updateOrderStatus(ord.id, e.target.value)}
+                              onChange={async (e) => {
+                                const res = await updateOrderStatus(ord.id, e.target.value);
+                                if (res && res.ok === false) {
+                                  showAdminAlert('error', res.error || `Could not update order #${ord.id} status.`);
+                                }
+                              }}
                               className="p-1.5 bg-paper rounded-lg border border-hairline text-[11px] font-semibold focus:outline-none"
                             >
                               <option value="Placed">Placed</option>
@@ -866,13 +1005,7 @@ export default function AdminDashboard() {
                 </div>
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => {
-                      setEditingProduct(null);
-                      setFormData(initialFormState);
-                      setFormError('');
-                      setImageInputTab('upload');
-                      setIsAddProductOpen(true);
-                    }}
+                    onClick={handleOpenAddModal}
                     className="px-3.5 py-1.5 bg-forest text-paper rounded-xl text-xs font-bold flex items-center gap-1.5 hover:bg-forest/90 transition-all shadow-xs"
                   >
                     <Plus className="w-3.5 h-3.5 stroke-[2.5]" /> Add Product
@@ -973,12 +1106,14 @@ export default function AdminDashboard() {
                         <div className="flex items-start justify-between gap-3">
                           <div className="flex items-center gap-3">
                             <div className="w-12 h-12 rounded-xl bg-cardcream border border-hairline/70 overflow-hidden flex items-center justify-center shrink-0">
-                              {p.image2D ? (
+                              {p.image2D && !failedThumbIds[p.id] ? (
                                 <img
                                   src={p.image2D}
                                   alt={p.name}
                                   className="w-full h-full object-cover"
-                                  onError={(e) => { e.target.style.display = 'none'; }}
+                                  onError={() =>
+                                    setFailedThumbIds((prev) => ({ ...prev, [p.id]: true }))
+                                  }
                                 />
                               ) : (
                                 <span className="text-xl">{p.fallbackEmoji || '🛒'}</span>
@@ -1120,7 +1255,8 @@ export default function AdminDashboard() {
                           <Tooltip
                             contentStyle={{ backgroundColor: '#F6F7F1', borderColor: '#D8CDB8', borderRadius: '12px' }}
                           />
-                          <Area type="monotone" dataKey="revenue" stroke="#123027" fillOpacity={1} fill="url(#colorRev)" />
+                          <Area type="monotone" dataKey="revenue" name="Revenue (₹)" stroke="#123027" fillOpacity={1} fill="url(#colorRev)" />
+                          <Area type="monotone" dataKey="profit" name="Est. Gross Profit (₹)" stroke="#D97706" fillOpacity={0} strokeDasharray="4 4" />
                         </AreaChart>
                       </ResponsiveContainer>
                     </div>
@@ -1173,7 +1309,7 @@ export default function AdminDashboard() {
                           const saved = await updateStoreSettings({ is_holiday_closed: nextValue });
                           if (!saved) {
                             setIsHolidayClosed(previousValue);
-                            alert('Unable to update holiday closure. Please try again.');
+                            showAdminAlert('error', 'Unable to update holiday closure. Please try again.');
                           }
                         }}
                         className="accent-kumkum w-4 h-4"
@@ -1184,11 +1320,16 @@ export default function AdminDashboard() {
                       <label className="block font-semibold text-ink-soft mb-1">Temporary Closure Reason</label>
                       <input
                         type="text"
-                        value={holidayReason}
-                        onChange={(e) => setHolidayReason(e.target.value)}
+                        value={holidayReasonInput}
+                        onChange={(e) => setDraftHolidayReason(e.target.value)}
                         onBlur={async (e) => {
-                          const saved = await updateStoreSettings({ holiday_reason: e.target.value });
-                          if (!saved) alert('Unable to save the holiday reason. Please try again.');
+                          const val = e.target.value.trim();
+                          setHolidayReason(val);
+                          setDraftHolidayReason(null);
+                          const saved = await updateStoreSettings({ holiday_reason: val });
+                          if (!saved) {
+                            showAdminAlert('error', 'Unable to save the holiday reason. Please try again.');
+                          }
                         }}
                         placeholder="e.g. Festival Holiday / Inventory Audit"
                         className="w-full p-2 bg-cardcream rounded-lg border border-hairline text-ink focus:outline-none"
@@ -1206,7 +1347,7 @@ export default function AdminDashboard() {
                           setNormalWindow(val);
                           setDraftNormalWindow(null);
                           const saved = await updateStoreSettings({ normal_window: val });
-                          if (!saved) alert('Unable to save delivery window.');
+                          if (!saved) showAdminAlert('error', 'Unable to save delivery window.');
                         }}
                         placeholder="Normal 2:15–5:15 PM"
                         className="w-full p-2 bg-cardcream rounded-lg border border-hairline text-ink focus:outline-none"
@@ -1226,7 +1367,7 @@ export default function AdminDashboard() {
                             const saved = await updateStoreSettings({ is_store_open: nextValue });
                             if (!saved) {
                               setIsStoreOpen(previousValue);
-                              alert('Unable to update store status. Please try again.');
+                              showAdminAlert('error', 'Unable to update store status. Please try again.');
                             }
                           }}
                           className="accent-forest w-4 h-4"
@@ -1245,7 +1386,7 @@ export default function AdminDashboard() {
                             const saved = await updateStoreSettings({ staff_available: nextValue });
                             if (!saved) {
                               setStaffAvailable(previousValue);
-                              alert('Unable to update staff availability. Please try again.');
+                              showAdminAlert('error', 'Unable to update staff availability. Please try again.');
                             }
                           }}
                           className="accent-forest w-4 h-4"
@@ -1290,6 +1431,145 @@ export default function AdminDashboard() {
                       ))}
                     </div>
                   )}
+                </div>
+              </div>
+
+              {/* Delivery Zones & PIN Serviceability Management */}
+              <div className="p-4 bg-paper border border-hairline rounded-2xl space-y-4 text-xs">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-semibold text-ink font-serif text-sm flex items-center gap-1.5">
+                      <MapPin className="w-4 h-4 text-forest" />
+                      <span>Delivery PIN Zones & Serviceability Rules</span>
+                    </h3>
+                    <p className="text-[11px] text-ink-soft">
+                      Configure per-PIN delivery fee, free threshold, 15-min emergency availability, and strict PIN enforcement
+                    </p>
+                  </div>
+                  <label className="flex items-center gap-2 font-bold text-ink cursor-pointer">
+                    <span>Strict PIN Allowlist</span>
+                    <input
+                      type="checkbox"
+                      checked={enforceDeliveryZones}
+                      onChange={async (e) => {
+                        const saved = await updateStoreSettings({ enforce_delivery_zones: e.target.checked });
+                        if (!saved) {
+                          showAdminAlert('error', 'Unable to update strict PIN zone enforcement.');
+                        }
+                      }}
+                      className="accent-forest w-4 h-4"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
+                  {deliveryZones.map((zone) => (
+                    <div key={zone.pincode} className="p-3 bg-cardcream rounded-xl border border-hairline flex items-start justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono font-bold text-ink">{zone.pincode}</span>
+                          <span className="text-[10px] font-bold text-forest bg-forest/10 px-1.5 py-0.2 rounded">
+                            {zone.estimatedMins}m
+                          </span>
+                        </div>
+                        <p className="font-semibold text-ink">{zone.areaName}</p>
+                        <p className="text-[10px] text-ink-soft">
+                          Fee: ₹{zone.deliveryFee} • Free ≥ ₹{zone.freeDeliveryMin} •{' '}
+                          {zone.emergencyEnabled ? '15m Express ON' : 'Normal Only'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ok = await deleteDeliveryZone(zone.pincode);
+                          if (!ok) showAdminAlert('error', `Could not remove PIN ${zone.pincode}.`);
+                        }}
+                        className="p-1 text-kumkum hover:bg-kumkum/10 rounded-lg cursor-pointer"
+                        title="Delete PIN zone"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="pt-3 border-t border-hairline/60 grid grid-cols-2 sm:grid-cols-6 gap-2 items-end">
+                  <div>
+                    <label className="block text-[10px] font-bold text-ink-soft mb-1">PIN Code *</label>
+                    <input
+                      type="text"
+                      maxLength={6}
+                      value={zoneForm.pincode}
+                      onChange={(e) => setZoneForm({ ...zoneForm, pincode: e.target.value.replace(/\D/g, '').slice(0, 6) })}
+                      placeholder="500033"
+                      className="w-full p-2 bg-cardcream rounded-lg border border-hairline font-mono text-xs"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-[10px] font-bold text-ink-soft mb-1">Area Name *</label>
+                    <input
+                      type="text"
+                      value={zoneForm.areaName}
+                      onChange={(e) => setZoneForm({ ...zoneForm, areaName: e.target.value })}
+                      placeholder="e.g. Kondapur"
+                      className="w-full p-2 bg-cardcream rounded-lg border border-hairline text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-ink-soft mb-1">Fee (₹) / Free ≥</label>
+                    <div className="flex gap-1">
+                      <input
+                        type="number"
+                        value={zoneForm.deliveryFee}
+                        onChange={(e) => setZoneForm({ ...zoneForm, deliveryFee: e.target.value })}
+                        className="w-1/2 p-2 bg-cardcream rounded-lg border border-hairline font-mono text-xs"
+                      />
+                      <input
+                        type="number"
+                        value={zoneForm.freeDeliveryMin}
+                        onChange={(e) => setZoneForm({ ...zoneForm, freeDeliveryMin: e.target.value })}
+                        className="w-1/2 p-2 bg-cardcream rounded-lg border border-hairline font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-ink-soft mb-1">Express ETA</label>
+                    <label className="flex items-center gap-1.5 text-[11px] font-semibold text-ink pt-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={zoneForm.emergencyEnabled}
+                        onChange={(e) => setZoneForm({ ...zoneForm, emergencyEnabled: e.target.checked })}
+                        className="accent-forest"
+                      />
+                      <span>Emergency</span>
+                    </label>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (zoneForm.pincode.length !== 6 || !zoneForm.areaName.trim()) {
+                        showAdminAlert('error', 'Enter a 6-digit PIN code and area name.');
+                        return;
+                      }
+                      const ok = await saveDeliveryZone(zoneForm);
+                      if (ok) {
+                        setZoneForm({
+                          pincode: '',
+                          areaName: '',
+                          deliveryFee: '10',
+                          freeDeliveryMin: '199',
+                          estimatedMins: '15',
+                          emergencyEnabled: true
+                        });
+                        showAdminAlert('success', 'Delivery zone saved cleanly.');
+                      } else {
+                        showAdminAlert('error', 'Failed to save delivery zone.');
+                      }
+                    }}
+                    className="px-3 py-2 bg-forest hover:bg-forest-soft text-paper rounded-lg text-xs font-bold cursor-pointer"
+                  >
+                    + Save PIN
+                  </button>
                 </div>
               </div>
             </div>
@@ -1415,15 +1695,51 @@ export default function AdminDashboard() {
           {/* TAB 6: MORNING ESSENTIALS SUBSCRIPTIONS */}
           {activeTab === 'subscriptions' && (
             <div className="bg-cardcream border border-hairline rounded-crate p-5 shadow-xs space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <h2 className="font-serif font-bold text-lg text-ink">6:30 AM Morning Essentials Subscriptions</h2>
                   <p className="text-xs text-ink-soft">Recurring morning milk, dairy, and pooja delivery schedules</p>
                 </div>
-                <span className="text-xs font-bold bg-forest/10 text-forest px-3 py-1 rounded-xl">
-                  {subscriptions.length} Total
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold bg-forest/10 text-forest px-3 py-1 rounded-xl">
+                    {subscriptions.length} Total
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isDispatchingSubs || morningDispatchPlan.dueSubscriptions.length === 0}
+                    onClick={async () => {
+                      setIsDispatchingSubs(true);
+                      try {
+                        const res = await dispatchDueMorningSubscriptions(tomorrowIso);
+                        showAdminAlert(res?.success ? 'success' : 'error', res?.message || 'Morning dispatch finished.');
+                      } finally {
+                        setIsDispatchingSubs(false);
+                      }
+                    }}
+                    className="px-3.5 py-1.5 bg-forest hover:bg-forest-soft disabled:opacity-50 text-paper rounded-xl text-xs font-bold cursor-pointer"
+                  >
+                    {isDispatchingSubs
+                      ? 'Dispatching...'
+                      : `Dispatch Tomorrow (${morningDispatchPlan.dueSubscriptions.length})`}
+                  </button>
+                </div>
               </div>
+
+              {morningDispatchPlan.dueSubscriptions.length > 0 && (
+                <div className="p-3.5 bg-paper rounded-2xl border border-forest/25 text-xs space-y-1.5">
+                  <div className="flex items-center justify-between font-bold text-forest">
+                    <span>Morning Route Manifest ({tomorrowIso})</span>
+                    <span className="font-mono">Est. ₹{morningDispatchPlan.totalValue}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {Object.entries(morningDispatchPlan.totalsByUnit).map(([label, qty]) => (
+                      <span key={label} className="px-2.5 py-0.5 bg-forest/10 text-ink rounded-full text-[11px] font-semibold">
+                        {qty}x {label}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {subscriptions.length === 0 ? (
                 <div className="p-8 bg-paper rounded-2xl border border-dashed border-hairline text-center text-xs text-ink-soft">
@@ -1452,7 +1768,12 @@ export default function AdminDashboard() {
                       </p>
                       <div className="flex items-center gap-2 pt-2 border-t border-hairline/60">
                         <button
-                          onClick={() => toggleSubscriptionStatus(sub.id)}
+                          onClick={async () => {
+                            const ok = await toggleSubscriptionStatus(sub.id);
+                            if (!ok) {
+                              showAdminAlert('error', 'Unable to update subscription status in database.');
+                            }
+                          }}
                           className="px-2.5 py-1 bg-cardcream hover:bg-hairline/60 text-ink rounded-lg text-[10px] font-bold border border-hairline flex items-center gap-1 cursor-pointer"
                         >
                           {sub.status === 'Active' ? (
@@ -1466,7 +1787,12 @@ export default function AdminDashboard() {
                           )}
                         </button>
                         <button
-                          onClick={() => cancelSubscription(sub.id)}
+                          onClick={async () => {
+                            const ok = await cancelSubscription(sub.id);
+                            if (!ok) {
+                              showAdminAlert('error', 'Unable to cancel subscription in database.');
+                            }
+                          }}
                           className="px-2.5 py-1 bg-kumkum/10 hover:bg-kumkum/20 text-kumkum rounded-lg text-[10px] font-bold border border-kumkum/20 flex items-center gap-1 cursor-pointer"
                         >
                           <Trash2 className="w-3 h-3" /> Cancel
@@ -1486,7 +1812,7 @@ export default function AdminDashboard() {
                 <div>
                   <h2 className="font-serif font-bold text-lg text-ink">Utility Bills & Recharges Desk</h2>
                   <p className="text-xs text-ink-soft">
-                    Manage customer mobile recharges, electricity bills, DTH, and credit card requests
+                    Manage customer mobile recharges, electricity bills, and DTH payment requests
                   </p>
                 </div>
                 <span className="text-xs font-bold bg-forest/10 text-forest px-3 py-1 rounded-xl">
@@ -1507,9 +1833,9 @@ export default function AdminDashboard() {
                     >
                       <div className="space-y-1">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-mono font-bold text-ink">#{txn.id}</span>
+                          <span className="font-mono font-bold text-ink">#{txn.referenceId || txn.id}</span>
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-forest/10 text-forest">
-                            {txn.categoryName}
+                            {txn.categoryName || txn.serviceType}
                           </span>
                           <span
                             className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
@@ -1524,11 +1850,17 @@ export default function AdminDashboard() {
                           </span>
                         </div>
                         <p className="text-ink font-medium">
-                          Account / Number: <span className="font-mono font-bold">{txn.consumerNumber}</span>
-                          {txn.operator ? ` • ${txn.operator}` : ''}
+                          Account / Number: <span className="font-mono font-bold">{txn.accountNumber}</span>
+                          {txn.provider ? ` • ${txn.provider}` : ''}
                         </p>
                         <p className="text-[11px] text-ink-soft">
-                          {txn.customerName || 'Customer'} • {txn.customerPhone || 'N/A'} • {txn.createdAt}
+                          {txn.customerName || 'Customer'} • {txn.customerPhone || 'N/A'} •{' '}
+                          {txn.createdAt
+                            ? new Date(txn.createdAt).toLocaleString('en-IN', {
+                                dateStyle: 'short',
+                                timeStyle: 'short'
+                              })
+                            : 'Today'}
                         </p>
                       </div>
 
@@ -1539,7 +1871,10 @@ export default function AdminDashboard() {
                             onClick={async () => {
                               setUpdatingUtilityId(txn.id);
                               try {
-                                await updateUtilityTransactionStatus(txn.id, 'Completed');
+                                const ok = await updateUtilityTransactionStatus(txn.id, 'Completed');
+                                if (!ok) {
+                                  showAdminAlert('error', 'Failed to mark utility request completed.');
+                                }
                               } finally {
                                 setUpdatingUtilityId(null);
                               }
@@ -1555,7 +1890,10 @@ export default function AdminDashboard() {
                             onClick={async () => {
                               setUpdatingUtilityId(txn.id);
                               try {
-                                await updateUtilityTransactionStatus(txn.id, 'Failed');
+                                const ok = await updateUtilityTransactionStatus(txn.id, 'Failed');
+                                if (!ok) {
+                                  showAdminAlert('error', 'Failed to mark utility request as failed.');
+                                }
                               } finally {
                                 setUpdatingUtilityId(null);
                               }
@@ -1569,6 +1907,92 @@ export default function AdminDashboard() {
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 8: RIDER CASH & UPI SETTLEMENTS */}
+          {activeTab === 'settlements' && (
+            <div className="bg-cardcream border border-hairline rounded-crate p-5 shadow-xs space-y-5">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="font-serif font-bold text-lg text-ink">End-of-Shift Cash & UPI Reconciliation</h2>
+                  <p className="text-xs text-ink-soft">
+                    Reconcile delivered COD cash and doorstep UPI collections per rider into closed settlement batches
+                  </p>
+                </div>
+                <span className="text-xs font-bold bg-forest/10 text-forest px-3 py-1 rounded-xl">
+                  {unsettledCollections.length} Pending Riders
+                </span>
+              </div>
+
+              {unsettledCollections.length === 0 ? (
+                <div className="p-6 bg-paper rounded-2xl border border-dashed border-hairline text-center text-xs text-ink-soft">
+                  All delivered & paid orders have been reconciled cleanly.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {unsettledCollections.map((grp) => (
+                    <div
+                      key={grp.riderKey}
+                      className="p-4 bg-paper rounded-2xl border border-hairline flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-serif font-bold text-sm text-ink">{grp.riderName}</span>
+                          <span className="px-2 py-0.5 rounded-full bg-forest/10 text-forest text-[10px] font-bold">
+                            {grp.orderIds.length} Order(s)
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-3 text-[11px] font-mono">
+                          <span className="text-kumkum font-bold">Cash (COD): ₹{grp.cashAmount}</span>
+                          <span className="text-forest font-bold">Doorstep UPI: ₹{grp.upiAmount}</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={settlingKey === grp.riderKey}
+                        onClick={async () => {
+                          setSettlingKey(grp.riderKey);
+                          try {
+                            const ok = await settleRiderCollection(grp, 'End of shift cash reconciliation');
+                            showAdminAlert(
+                              ok ? 'success' : 'error',
+                              ok
+                                ? `Settled ₹${grp.totalAmount} from ${grp.riderName}.`
+                                : 'Could not record rider settlement batch.'
+                            );
+                          } finally {
+                            setSettlingKey(null);
+                          }
+                        }}
+                        className="px-4 py-2 bg-forest hover:bg-forest-soft disabled:opacity-50 text-paper rounded-xl text-xs font-bold cursor-pointer shrink-0"
+                      >
+                        {settlingKey === grp.riderKey ? 'Settling...' : `Settle ₹${grp.totalAmount}`}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {(riderSettlements || []).length > 0 && (
+                <div className="pt-3 border-t border-hairline space-y-2">
+                  <h3 className="font-serif font-bold text-sm text-ink">Recent Settlement History</h3>
+                  <div className="space-y-2">
+                    {riderSettlements.map((batch) => (
+                      <div key={batch.id} className="p-3 bg-paper rounded-xl border border-hairline flex items-center justify-between text-xs">
+                        <div>
+                          <span className="font-mono font-bold text-forest">#{batch.id}</span>
+                          <span className="font-semibold text-ink ml-2">{batch.riderName}</span>
+                          <span className="text-[11px] text-ink-soft ml-2">({batch.orderIds?.length || 0} orders)</span>
+                        </div>
+                        <div className="font-mono font-bold text-ink">
+                          Cash ₹{batch.cashAmount} • UPI ₹{batch.upiAmount}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>
@@ -1754,6 +2178,44 @@ export default function AdminDashboard() {
                         </span>
                       </div>
                     )}
+
+                    <div className="grid grid-cols-3 gap-2.5 pt-1">
+                      <div>
+                        <label className="block font-bold text-ink mb-1">Cost Price (₹)</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          placeholder="e.g. 95"
+                          value={formData.costPrice}
+                          onChange={(e) => setFormData({ ...formData, costPrice: e.target.value })}
+                          className="w-full p-2 bg-cardcream/60 rounded-xl border border-hairline text-ink font-mono focus:outline-none focus:border-forest"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-bold text-ink mb-1">GST Rate</label>
+                        <select
+                          value={formData.gstRate}
+                          onChange={(e) => setFormData({ ...formData, gstRate: e.target.value })}
+                          className="w-full p-2 bg-cardcream/60 rounded-xl border border-hairline text-ink font-mono focus:outline-none focus:border-forest"
+                        >
+                          <option value="0">0% (Exempt)</option>
+                          <option value="5">5% GST</option>
+                          <option value="12">12% GST</option>
+                          <option value="18">18% GST</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block font-bold text-ink mb-1">HSN Code</label>
+                        <input
+                          type="text"
+                          placeholder="e.g. 1006"
+                          value={formData.hsnCode}
+                          onChange={(e) => setFormData({ ...formData, hsnCode: e.target.value })}
+                          className="w-full p-2 bg-cardcream/60 rounded-xl border border-hairline text-ink font-mono focus:outline-none focus:border-forest"
+                        />
+                      </div>
+                    </div>
 
                     <div className="grid grid-cols-2 gap-3 pt-1">
                       <div>
@@ -2183,6 +2645,27 @@ export default function AdminDashboard() {
                 <span>Delivery Fee:</span>
                 <span>₹{printOrder.deliveryFee}</span>
               </div>
+              {Number(printOrder.emergencyFee || 0) > 0 && (
+                <div className="flex justify-between text-red-700 font-semibold">
+                  <span>Emergency Express Fee:</span>
+                  <span>+₹{printOrder.emergencyFee}</span>
+                </div>
+              )}
+              {(() => {
+                const gst = computeGstBreakdown(printOrder.items || [], products);
+                return (
+                  <div className="text-[10px] text-gray-700 pt-1 mt-1 border-t border-dotted border-gray-300 space-y-0.5">
+                    <div className="flex justify-between">
+                      <span>Taxable Value:</span>
+                      <span>₹{gst.taxableSubtotal}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>CGST + SGST (Incl.):</span>
+                      <span>₹{gst.cgst} + ₹{gst.sgst} = ₹{gst.totalTax}</span>
+                    </div>
+                  </div>
+                );
+              })()}
               <div className="flex justify-between font-bold text-sm pt-1 border-t border-gray-400">
                 <span>TOTAL PAYABLE:</span>
                 <span>₹{printOrder.totalAmount}</span>

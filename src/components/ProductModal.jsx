@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Plus, Minus, ShoppingBag, ShieldCheck, Truck, Clock, Heart, Calendar, Trash2 } from 'lucide-react';
+import { X, Plus, Minus, ShoppingBag, ShieldCheck, Truck, Clock, Heart, Calendar, Trash2, Bell } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 
 export default function ProductModal() {
@@ -17,7 +17,9 @@ export default function ProductModal() {
     isStoreOpen,
     isHolidayClosed,
     getProductVariants,
-    getItemQuantityInCart
+    getItemQuantityInCart,
+    stockAlerts,
+    requestRestockAlert
   } = useStore();
 
   const [qty, setQty] = useState(1);
@@ -259,12 +261,30 @@ export default function ProductModal() {
             <ShoppingBag className="w-4 h-4" />
             <span>Add {qty} to cart • ₹{activePrice * qty}</span>
           </button>
+        ) : maxAvailable === 0 ? (
+          <button
+            type="button"
+            onClick={() => requestRestockAlert(selectedProduct.id)}
+            disabled={(stockAlerts || []).includes(selectedProduct.id)}
+            className={`w-full py-3 rounded-xl font-bold text-xs border flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+              (stockAlerts || []).includes(selectedProduct.id)
+                ? 'bg-forest/10 text-forest border-forest/30 cursor-default'
+                : 'bg-kumkum/10 hover:bg-kumkum/20 text-kumkum border-kumkum/30'
+            }`}
+          >
+            <Bell className="w-4 h-4" />
+            <span>
+              {(stockAlerts || []).includes(selectedProduct.id)
+                ? '✓ Restock Alert Activated'
+                : 'Notify Me When Back in Stock'}
+            </span>
+          </button>
         ) : (
           <button
             disabled
             className="w-full py-3 bg-kumkum/10 text-kumkum rounded-xl font-semibold text-xs border border-kumkum/20 cursor-not-allowed"
           >
-            {maxAvailable > 0 ? 'Max Stock Added in Cart' : 'Currently Unavailable'}
+            Max Stock Added in Cart
           </button>
         )}
 

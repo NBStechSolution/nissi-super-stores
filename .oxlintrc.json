@@ -1,7 +1,21 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "oxc"],
+  "plugins": ["react", "oxc", "eslint"],
+  "env": {
+    "browser": true,
+    "es2024": true,
+    "node": true
+  },
+  "overrides": [
+    {
+      "files": ["supabase/functions/**"],
+      "globals": {
+        "Deno": "readonly"
+      }
+    }
+  ],
   "rules": {
+    "no-undef": "error",
     "react/rules-of-hooks": "error",
     "react/only-export-components": "off"
   }

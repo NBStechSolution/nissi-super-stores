@@ -29,13 +29,17 @@ function MainContent() {
     isAdminOrStaff,
     isManagementUser,
     setIsLoginOpen,
-    storeAnnouncement,
     userPhone,
     userName,
     selectedProduct,
-    utilityType
+    utilityType,
+    isUtilityModalOpen,
+    subscriptionTargetProduct,
+    isSubscriptionModalOpen
   } = useStore();
-  const [isOnline, setIsOnline] = React.useState(navigator.onLine);
+  const [isOnline, setIsOnline] = React.useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
 
   React.useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -53,29 +57,16 @@ function MainContent() {
 
       {/* Network Offline Notification Banner */}
       {!isOnline && (
-        <div className="mb-4 p-3 bg-kumkum text-paper rounded-2xl text-xs font-semibold flex items-center justify-between shadow-md animate-fade-in">
-          <span>⚠️ You are currently offline. Orders and updates will sync automatically once reconnected.</span>
-          <span className="text-[10px] bg-paper/20 px-2.5 py-0.5 rounded-full uppercase font-bold tracking-wider">Offline</span>
+        <div role="status" className="mb-4 p-3 bg-kumkum text-paper rounded-2xl text-xs font-semibold flex items-center justify-between shadow-md animate-fade-in">
+          <span>⚠️ You are currently offline. Saved basket & order history remain available; reconnect before placing cloud orders.</span>
+          <span className="text-[10px] bg-paper/20 px-2.5 py-0.5 rounded-full uppercase font-bold tracking-wider shrink-0 ml-2">Offline</span>
         </div>
       )}
 
       {/* Holiday Store Closed Notice */}
       {isHolidayClosed && (
-        <div className="mb-6 p-4 bg-kumkum/10 border border-kumkum/30 text-kumkum rounded-crate text-xs font-semibold flex items-center justify-between">
+        <div role="status" className="mb-6 p-4 bg-kumkum/10 border border-kumkum/30 text-kumkum rounded-crate text-xs font-semibold flex items-center justify-between">
           <span>📢 Notice: Store is currently paused due to {holidayReason}. Online orders will resume shortly.</span>
-        </div>
-      )}
-
-      {/* Live Store Announcement Banner */}
-      {storeAnnouncement?.enabled && storeAnnouncement?.text && activeView === 'home' && (
-        <div className="mb-5 p-3.5 bg-forest text-paper rounded-2xl text-xs font-medium flex items-center justify-between shadow-xs animate-fade-in">
-          <div className="flex items-center gap-2.5">
-            <span className="text-base shrink-0">📢</span>
-            <span className="font-sans leading-snug">{storeAnnouncement.text}</span>
-          </div>
-          <span className="text-[10px] bg-paper/20 text-paper px-2.5 py-0.5 rounded-full font-bold uppercase tracking-wider shrink-0 ml-3 hidden sm:inline">
-            Notice
-          </span>
         </div>
       )}
 

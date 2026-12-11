@@ -14,6 +14,8 @@ import {
   MessageSquare
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import EmergencySlaBadge from './EmergencySlaBadge';
+import { computeRiderCollectionSummary } from '../utils/storeHelpers';
 
 export default function DeliveryStaffView() {
   const {
@@ -35,6 +37,7 @@ export default function DeliveryStaffView() {
   const [riderQrOrder, setRiderQrOrder] = useState(null);
   const [copiedUpi, setCopiedUpi] = useState(false);
   const [qrViewMode, setQrViewMode] = useState('dynamic'); // 'dynamic' | 'merchant'
+  const [staffError, setStaffError] = useState('');
 
   const currentRiderProfile = riders.find((r) => r.id === supabaseAuthUser?.id);
   const currentRiderName =
@@ -51,6 +54,15 @@ export default function DeliveryStaffView() {
 
   const activeDeliveries = scopedOrders.filter((o) => o.status !== 'Delivered' && o.status !== 'Cancelled');
   const completedDeliveries = scopedOrders.filter((o) => o.status === 'Delivered');
+  const myCollectionSummary = computeRiderCollectionSummary(scopedOrders, riders);
+  const myUnsettled = myCollectionSummary.reduce(
+    (acc, g) => ({
+      cash: acc.cash + g.cashAmount,
+      upi: acc.upi + g.upiAmount,
+      count: acc.count + g.orderIds.length
+    }),
+    { cash: 0, upi: 0, count: 0 }
+  );
 
   const resolveItemName = (item) => {
     if (item.name) return item.name;
@@ -86,9 +98,15 @@ export default function DeliveryStaffView() {
     }
   };
 
-  const handleDirectDeliver = (orderId, method = 'Doorstep UPI') => {
-    verifyAndDeliverOrder(orderId, method);
+  const handleDirectDeliver = async (orderId, method = 'Doorstep UPI') => {
+    setStaffError('');
+    const res = await verifyAndDeliverOrder(orderId, method);
+    if (res && res.success === false) {
+      setStaffError(res.message || 'Could not confirm delivery in database.');
+      return false;
+    }
     playDeliveryChime();
+    return true;
   };
 
   return (
@@ -130,7 +148,11 @@ export default function DeliveryStaffView() {
               {supabaseAuthUser?.id && (
                 <select
                   value={currentRiderStatus}
-                  onChange={(e) => updateRiderAvailability(supabaseAuthUser.id, e.target.value)}
+                  onChange={async (e) => {
+                    setStaffError('');
+                    const ok = await updateRiderAvailability(supabaseAuthUser.id, e.target.value);
+                    if (!ok) setStaffError('Could not update availability status.');
+                  }}
                   className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-paper border border-hairline text-ink focus:outline-none cursor-pointer"
                   title="Update availability status"
                 >
@@ -170,6 +192,19 @@ export default function DeliveryStaffView() {
         </div>
       </div>
 
+      {staffError && (
+        <div className="p-3 bg-kumkum/10 border border-kumkum/30 rounded-xl text-xs font-semibold text-kumkum flex items-center justify-between">
+          <span>{staffError}</span>
+          <button
+            type="button"
+            onClick={() => setStaffError('')}
+            className="text-[11px] font-bold hover:underline cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Active Orders List */}
       {activeTab === 'active' && (
         <div className="space-y-4">
@@ -192,9 +227,16 @@ export default function DeliveryStaffView() {
                   <div className="flex items-center gap-2">
                     <span className="font-mono font-bold text-base text-ink">#{ord.id}</span>
                     {ord.isEmergency && (
-                      <span className="px-2.5 py-0.5 bg-kumkum text-paper rounded-full text-xs font-bold animate-pulse flex items-center gap-1">
-                        <Zap className="w-3.5 h-3.5 fill-paper" /> 15-Min Emergency Priority
-                      </span>
+                      <>
+                        <span className="px-2.5 py-0.5 bg-kumkum text-paper rounded-full text-xs font-bold animate-pulse flex items-center gap-1">
+                          <Zap className="w-3.5 h-3.5 fill-paper" /> 15-Min Emergency Priority
+                        </span>
+                        <EmergencySlaBadge
+                          isEmergency={ord.isEmergency}
+                          status={ord.status}
+                          createdAt={ord.createdAt}
+                        />
+                      </>
                     )}
                   </div>
                   <div className="flex items-center gap-2">
@@ -348,6 +390,17 @@ export default function DeliveryStaffView() {
       {/* Completed History List */}
       {activeTab === 'history' && (
         <div className="space-y-3">
+          {myUnsettled.count > 0 && (
+            <div className="p-4 bg-forest/10 border border-forest/25 rounded-2xl flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-bold text-forest">
+                Unsettled Shift Collections ({myUnsettled.count} order{myUnsettled.count === 1 ? '' : 's'}):
+              </span>
+              <div className="flex flex-wrap gap-3 font-mono font-bold">
+                <span className="text-kumkum">Cash (COD): ₹{myUnsettled.cash}</span>
+                <span className="text-forest">Doorstep UPI QR: ₹{myUnsettled.upi}</span>
+              </div>
+            </div>
+          )}
           {completedDeliveries.map((ord) => (
             <div key={ord.id} className="p-4 bg-cardcream border border-hairline rounded-2xl flex items-center justify-between text-xs">
               <div>
@@ -392,7 +445,7 @@ export default function DeliveryStaffView() {
               </div>
               {(printSlipOrder.items || []).map((it, idx) => (
                 <div key={idx} className="flex justify-between">
-                  <span className="truncate max-w-[220px]">[ ] {resolveItemName(it)}</span>
+                  <span className="truncate max-w-[220px]">[ ] {resolveItemName(it)}{it.unit ? ` (${it.unit})` : ''}</span>
                   <span>{it.quantity || 1}</span>
                 </div>
               ))}
@@ -519,9 +572,9 @@ export default function DeliveryStaffView() {
               {/* 1-Tap UPI Received */}
               <button
                 type="button"
-                onClick={() => {
-                  handleDirectDeliver(riderQrOrder.id, 'Doorstep UPI');
-                  setRiderQrOrder(null);
+                onClick={async () => {
+                  const ok = await handleDirectDeliver(riderQrOrder.id, 'Doorstep UPI');
+                  if (ok) setRiderQrOrder(null);
                 }}
                 className="w-full py-3 bg-forest text-paper font-bold text-xs rounded-xl shadow-md hover:bg-forest-soft transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98"
               >
@@ -532,9 +585,9 @@ export default function DeliveryStaffView() {
               {/* 1-Tap Cash Received */}
               <button
                 type="button"
-                onClick={() => {
-                  handleDirectDeliver(riderQrOrder.id, 'Cash on Delivery');
-                  setRiderQrOrder(null);
+                onClick={async () => {
+                  const ok = await handleDirectDeliver(riderQrOrder.id, 'Cash on Delivery');
+                  if (ok) setRiderQrOrder(null);
                 }}
                 className="w-full py-2 bg-cardcream hover:bg-hairline/60 text-ink font-bold text-xs rounded-xl border border-hairline transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
               >

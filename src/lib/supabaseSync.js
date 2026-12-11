@@ -10,6 +10,8 @@ const mapVariantRow = (row) => ({
   mrp: Number(row.mrp ?? row.price),
   stock: Number(row.stock ?? 0),
   lowStockThreshold: Number(row.low_stock_threshold ?? 5),
+  costPrice: Number(row.cost_price ?? 0),
+  gstRate: Number(row.gst_rate ?? 0),
   isActive: Boolean(row.is_active)
 });
 
@@ -40,6 +42,7 @@ export const mapOrderRow = (row, catalogProducts = []) => {
     discountAmount: Number(row.discount_amount || 0),
     appliedCoupon: row.applied_coupon || null,
     deliveryFee: Number(row.delivery_fee || 0),
+    emergencyFee: Number(row.emergency_fee || 0),
     totalAmount: Number(row.total_amount || 0),
     deliveryType: row.delivery_type || 'Normal',
     status: row.status || 'Placed',
@@ -51,7 +54,11 @@ export const mapOrderRow = (row, catalogProducts = []) => {
     paymentMethod: row.payment_method || 'Doorstep UPI Scanner',
     paymentStatus: row.payment_status || 'Unpaid (Collect at Doorstep)',
     upiId: row.upi_id || 'abicharan07@axl',
-    utr: row.utr || '',
+    utr: row.utr || row.customer_utr || '',
+    customerUtr: row.customer_utr || row.utr || '',
+    gstAmount: Number(row.gst_amount || 0),
+    settlementBatchId: row.settlement_batch_id || null,
+    settledAt: row.settled_at || null,
     paymentProof: row.payment_proof || null,
     assignedRider: row.assigned_rider || null,
     assignedRiderId: row.assigned_rider_id || null,
@@ -97,7 +104,10 @@ export async function fetchProductsFromSupabase() {
         description: row.description,
         image2D: row.image_2d || row.image2D,
         fallbackEmoji: row.fallback_emoji || row.fallbackEmoji || '🛒',
-        imageBg: row.image_bg || row.imageBg || '#F5F5F0'
+        imageBg: row.image_bg || row.imageBg || '#F5F5F0',
+        costPrice: Number(row.cost_price ?? row.costPrice ?? 0),
+        gstRate: Number(row.gst_rate ?? row.gstRate ?? 0),
+        hsnCode: row.hsn_code || row.hsnCode || ''
       }));
     }
   } catch (err) {
@@ -115,7 +125,7 @@ export async function fetchProductVariantsFromSupabase() {
   try {
     const { data, error } = await supabase
       .from('product_variants')
-      .select('id, product_id, unit, price, mrp, stock, low_stock_threshold, is_active')
+      .select('id, product_id, unit, price, mrp, stock, low_stock_threshold, cost_price, gst_rate, is_active')
       .eq('is_active', true)
       .order('product_id')
       .order('price');
@@ -159,7 +169,10 @@ export async function saveProductToSupabase(product) {
       description: product.description || '',
       image_2d: product.image2D || '',
       fallback_emoji: product.fallbackEmoji || '🛒',
-      image_bg: product.imageBg || '#F5F5F0'
+      image_bg: product.imageBg || '#F5F5F0',
+      cost_price: Math.max(0, Number(product.costPrice) || 0),
+      gst_rate: Math.max(0, Number(product.gstRate) || 0),
+      hsn_code: String(product.hsnCode || '').trim()
     };
 
     const { error } = await supabase.from('products').upsert(row);
@@ -177,7 +190,9 @@ export async function saveProductToSupabase(product) {
               price: row.price,
               mrp: row.mrp,
               stock: row.stock,
-              lowStockThreshold: row.low_stock_threshold
+              lowStockThreshold: row.low_stock_threshold,
+              costPrice: row.cost_price,
+              gstRate: row.gst_rate
             }
           ];
 
@@ -188,6 +203,8 @@ export async function saveProductToSupabase(product) {
       mrp: Math.max(0, Number(v.mrp ?? v.price ?? row.mrp) || 0),
       stock: Math.max(0, Number(v.stock ?? row.stock) || 0),
       low_stock_threshold: Math.max(0, Number(v.lowStockThreshold ?? row.low_stock_threshold) || 5),
+      cost_price: Math.max(0, Number(v.costPrice ?? row.cost_price) || 0),
+      gst_rate: Math.max(0, Number(v.gstRate ?? row.gst_rate) || 0),
       is_active: true,
       updated_at: new Date().toISOString()
     }));
@@ -195,7 +212,7 @@ export async function saveProductToSupabase(product) {
     const { data: savedVariants, error: varError } = await supabase
       .from('product_variants')
       .upsert(variantRows, { onConflict: 'product_id,unit' })
-      .select('id, product_id, unit, price, mrp, stock, low_stock_threshold, is_active');
+      .select('id, product_id, unit, price, mrp, stock, low_stock_threshold, cost_price, gst_rate, is_active');
 
     if (varError) {
       console.warn('Supabase product variants save warning:', varError.message);
@@ -314,6 +331,7 @@ export async function createSecureOrderInSupabase({
   pincode,
   deliveryType,
   paymentMethod,
+  upiRef,
   items,
   appliedCoupon
 }) {
@@ -330,7 +348,8 @@ export async function createSecureOrderInSupabase({
       p_payment_method: paymentMethod || 'Doorstep UPI Scanner',
       p_items: items || [],
       p_applied_coupon: appliedCoupon || null,
-      p_pincode: pincode || ''
+      p_pincode: pincode || '',
+      p_upi_ref: upiRef || ''
     });
 
     if (error) {
@@ -374,14 +393,18 @@ export async function cancelCustomerOrderInSupabase(orderId, token) {
  * Update order status in Supabase (authenticated management / assigned staff)
  */
 export async function updateOrderStatusInSupabase(orderId, status) {
-  if (!isSupabaseConfigured || !supabase) return false;
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, order: null, error: 'Supabase is not configured.' };
+  }
   try {
-    const { error: rpcError } = await supabase.rpc('admin_update_order_status', {
+    const { data: rpcData, error: rpcError } = await supabase.rpc('admin_update_order_status', {
       p_order_id: orderId,
       p_status: status,
       p_note: `Status updated to ${status}`
     });
-    if (!rpcError) return true;
+    if (!rpcError) {
+      return { ok: true, order: rpcData || null, error: null };
+    }
 
     const nowIso = new Date().toISOString();
     const payload = { status, updated_at: nowIso };
@@ -389,19 +412,21 @@ export async function updateOrderStatusInSupabase(orderId, status) {
       payload.delivered_at = nowIso;
     }
 
-    const { error } = await supabase
+    const { data, error } = await supabase
       .from('orders')
       .update(payload)
-      .eq('id', orderId);
+      .eq('id', orderId)
+      .select()
+      .single();
 
     if (error) {
       console.warn('Supabase updateOrderStatus error:', error.message);
-      return false;
+      return { ok: false, order: null, error: error.message };
     }
-    return true;
+    return { ok: true, order: data || null, error: null };
   } catch (err) {
     console.warn('Supabase updateOrderStatus exception:', err);
-    return false;
+    return { ok: false, order: null, error: err?.message || 'Failed to update order status.' };
   }
 }
 
@@ -486,21 +511,9 @@ export async function updateStoreSettingsInSupabase(changes) {
 }
 
 export function subscribeToStoreSettings(onUpdate) {
-  if (!isSupabaseConfigured || !supabase) return () => {};
-  try {
-    const channel = supabase
-      .channel('public:store_settings')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'store_settings' }, (payload) => {
-        if (onUpdate && payload?.new) onUpdate(payload.new);
-      })
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  } catch {
-    return () => {};
-  }
+  return createTableSubscriber('store_settings', (payload) => {
+    if (onUpdate && payload?.new) onUpdate(payload.new);
+  });
 }
 
 /**
@@ -564,7 +577,7 @@ export async function fetchRidersFromSupabase() {
   }
 }
 
-export async function assignOrderToRiderInSupabase(orderId, rider) {
+export async function assignOrderToRiderInSupabase(orderId, rider, currentOrderStatus = '') {
   if (!isSupabaseConfigured || !supabase || !orderId || !rider) return null;
 
   const edgeRes = await invokeRiderEdgeFunction(`/riders/${encodeURIComponent(rider.id)}/assign`, {
@@ -578,13 +591,18 @@ export async function assignOrderToRiderInSupabase(orderId, rider) {
 
   try {
     const riderLabel = rider.phone ? `${rider.name} (${rider.phone})` : rider.name;
+    const updateFields = {
+      assigned_rider_id: rider.id,
+      assigned_rider: riderLabel,
+      updated_at: new Date().toISOString()
+    };
+    if (currentOrderStatus === 'Placed') {
+      updateFields.status = 'Confirmed';
+    }
+
     const { data, error } = await supabase
       .from('orders')
-      .update({
-        assigned_rider_id: rider.id,
-        assigned_rider: riderLabel,
-        updated_at: new Date().toISOString()
-      })
+      .update(updateFields)
       .eq('id', orderId)
       .select()
       .single();
@@ -707,10 +725,13 @@ export async function createUtilityTransactionInSupabase({
   provider,
   accountNumber,
   amount,
+  customerName,
   customerPhone,
   token
 }) {
-  if (!isSupabaseConfigured || !supabase || !token) return null;
+  if (!isSupabaseConfigured || !supabase || !token) {
+    return { txn: null, error: 'Supabase is not configured.' };
+  }
   try {
     const { data, error } = await supabase.rpc('create_utility_transaction', {
       p_service_type: serviceType,
@@ -718,12 +739,15 @@ export async function createUtilityTransactionInSupabase({
       p_account_number: accountNumber,
       p_amount: Number(amount),
       p_customer_phone: customerPhone || '',
-      p_token: token
+      p_token: token,
+      p_customer_name: customerName || 'Customer'
     });
-    if (error) return null;
-    return data;
-  } catch {
-    return null;
+    if (error) {
+      return { txn: null, error: error.message || 'Could not record utility request.' };
+    }
+    return { txn: data || null, error: null };
+  } catch (err) {
+    return { txn: null, error: err?.message || 'Could not record utility request.' };
   }
 }
 
@@ -788,67 +812,301 @@ export async function deleteSubscriptionByAdminInSupabase(id) {
   }
 }
 
-/**
- * Subscribe to realtime order updates
- */
+function createTableSubscriber(tableName, onPayload) {
+  if (!isSupabaseConfigured || !supabase) return () => {};
+  try {
+    const channel = supabase
+      .channel(`public:${tableName}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: tableName }, (payload) => {
+        if (onPayload) onPayload(payload);
+      })
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  } catch (err) {
+    console.warn(`Supabase realtime ${tableName} subscription failed:`, err);
+    return () => {};
+  }
+}
+
 export function subscribeToOrders(onUpdate) {
-  if (!isSupabaseConfigured || !supabase) return () => {};
-  try {
-    const channel = supabase
-      .channel('public:orders')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, (payload) => {
-        if (onUpdate) onUpdate(payload);
-      })
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  } catch (err) {
-    console.warn('Supabase realtime subscription failed:', err);
-    return () => {};
-  }
+  return createTableSubscriber('orders', onUpdate);
 }
 
-/**
- * Subscribe to realtime product updates (inserts, updates, deletes)
- */
 export function subscribeToProducts(onUpdate) {
-  if (!isSupabaseConfigured || !supabase) return () => {};
-  try {
-    const channel = supabase
-      .channel('public:products')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, (payload) => {
-        if (onUpdate) onUpdate(payload);
-      })
-      .subscribe();
+  return createTableSubscriber('products', onUpdate);
+}
 
-    return () => {
-      supabase.removeChannel(channel);
-    };
+export function subscribeToProductVariants(onUpdate) {
+  return createTableSubscriber('product_variants', onUpdate);
+}
+
+export function subscribeToSubscriptions(onUpdate) {
+  return createTableSubscriber('subscriptions', onUpdate);
+}
+
+export function subscribeToUtilityTransactions(onUpdate) {
+  return createTableSubscriber('utility_transactions', onUpdate);
+}
+
+export function subscribeToRiderProfiles(onUpdate) {
+  return createTableSubscriber('profiles', onPayloadWrapper(onUpdate));
+}
+
+export function subscribeToDeliveryZones(onUpdate) {
+  return createTableSubscriber('delivery_zones', onUpdate);
+}
+
+export function subscribeToRiderSettlements(onUpdate) {
+  return createTableSubscriber('rider_settlements', onUpdate);
+}
+
+/**
+ * Upload compressed image (File or data URL) to Supabase Storage bucket ('product-images')
+ */
+export async function uploadProductImageToSupabase(fileOrDataUrl, productKey = 'item') {
+  if (!isSupabaseConfigured || !supabase || !fileOrDataUrl) return null;
+  try {
+    let blob = null;
+    if (typeof fileOrDataUrl === 'string' && fileOrDataUrl.startsWith('data:')) {
+      const response = await fetch(fileOrDataUrl);
+      blob = await response.blob();
+    } else if (typeof Blob !== 'undefined' && fileOrDataUrl instanceof Blob) {
+      blob = fileOrDataUrl;
+    }
+    if (!blob) return null;
+
+    const ext = blob.type === 'image/png' ? 'png' : blob.type === 'image/webp' ? 'webp' : 'jpg';
+    const safeKey = String(productKey).replace(/[^a-zA-Z0-9_-]/g, '');
+    const filePath = `${safeKey || 'product'}-${Date.now()}.${ext}`;
+
+    const { error } = await supabase.storage
+      .from('product-images')
+      .upload(filePath, blob, { upsert: true, contentType: blob.type || 'image/jpeg' });
+
+    if (error) {
+      console.warn('Supabase storage upload warning:', error.message);
+      return null;
+    }
+
+    const { data } = supabase.storage.from('product-images').getPublicUrl(filePath);
+    return data?.publicUrl || null;
   } catch (err) {
-    console.warn('Supabase realtime products subscription failed:', err);
-    return () => {};
+    console.warn('Supabase storage upload error:', err);
+    return null;
   }
 }
 
 /**
- * Subscribe to realtime product_variants updates
+ * Delivery Zones sync
  */
-export function subscribeToProductVariants(onUpdate) {
-  if (!isSupabaseConfigured || !supabase) return () => {};
+export async function fetchDeliveryZonesFromSupabase() {
+  if (!isSupabaseConfigured || !supabase) return null;
   try {
-    const channel = supabase
-      .channel('public:product_variants')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'product_variants' }, (payload) => {
-        if (onUpdate) onUpdate(payload);
-      })
-      .subscribe();
+    const { data, error } = await supabase
+      .from('delivery_zones')
+      .select('*')
+      .order('pincode', { ascending: true });
+    if (error || !Array.isArray(data)) return null;
+    return data.map((z) => ({
+      pincode: z.pincode,
+      areaName: z.area_name,
+      deliveryFee: Number(z.delivery_fee ?? 10),
+      freeDeliveryMin: Number(z.free_delivery_min ?? 199),
+      emergencyEnabled: z.emergency_enabled !== false,
+      estimatedMins: Number(z.estimated_mins ?? 15),
+      isActive: z.is_active !== false
+    }));
+  } catch {
+    return null;
+  }
+}
 
-    return () => {
-      supabase.removeChannel(channel);
+export async function saveDeliveryZoneInSupabase(zone) {
+  if (!isSupabaseConfigured || !supabase || !zone?.pincode) return false;
+  try {
+    const { error } = await supabase.from('delivery_zones').upsert(
+      {
+        pincode: String(zone.pincode).trim(),
+        area_name: String(zone.areaName || 'Service Area').trim(),
+        delivery_fee: Math.max(0, Number(zone.deliveryFee ?? 10)),
+        free_delivery_min: Math.max(0, Number(zone.freeDeliveryMin ?? 199)),
+        emergency_enabled: zone.emergencyEnabled !== false,
+        estimated_mins: Math.max(5, Number(zone.estimatedMins ?? 15)),
+        is_active: zone.isActive !== false,
+        updated_at: new Date().toISOString()
+      },
+      { onConflict: 'pincode' }
+    );
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteDeliveryZoneInSupabase(pincode) {
+  if (!isSupabaseConfigured || !supabase || !pincode) return false;
+  try {
+    const { error } = await supabase.from('delivery_zones').delete().eq('pincode', String(pincode));
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Subscription Skip Date & Batch Dispatch RPCs
+ */
+export async function toggleSubscriptionSkipDateInSupabase(id, token, dateIso) {
+  if (!isSupabaseConfigured || !supabase || !id || !token || !dateIso) return null;
+  try {
+    const { data, error } = await supabase.rpc('toggle_subscription_skip_date', {
+      p_id: id,
+      p_token: token,
+      p_date: dateIso
+    });
+    if (error) return null;
+    return data || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function markSubscriptionsDispatchedInSupabase(subIds, dateIso) {
+  if (!isSupabaseConfigured || !supabase || !Array.isArray(subIds) || subIds.length === 0) return false;
+  try {
+    const { error } = await supabase.rpc('admin_mark_subscriptions_dispatched', {
+      p_sub_ids: subIds,
+      p_date: dateIso
+    });
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Out-of-stock Restock Alerts
+ */
+export async function registerStockAlertInSupabase(productId, phone, token) {
+  if (!isSupabaseConfigured || !supabase || !productId || !token) return false;
+  try {
+    const { error } = await supabase.rpc('register_stock_alert', {
+      p_product_id: productId,
+      p_phone: phone || '',
+      p_token: token
+    });
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rider Settlements
+ */
+export async function fetchRiderSettlementsFromSupabase() {
+  if (!isSupabaseConfigured || !supabase) return null;
+  try {
+    const { data, error } = await supabase
+      .from('rider_settlements')
+      .select('*')
+      .order('created_at', { ascending: false });
+    if (error || !Array.isArray(data)) return null;
+    return data.map((s) => ({
+      id: s.id,
+      riderId: s.rider_id,
+      riderName: s.rider_name,
+      cashAmount: Number(s.cash_amount || 0),
+      upiAmount: Number(s.upi_amount || 0),
+      cardAmount: Number(s.card_amount || 0),
+      orderIds: Array.isArray(s.order_ids) ? s.order_ids : [],
+      notes: s.notes || '',
+      createdAt: s.created_at
+    }));
+  } catch {
+    return null;
+  }
+}
+
+export async function settleRiderOrdersInSupabase({
+  riderId,
+  riderName,
+  orderIds,
+  cashAmount,
+  upiAmount,
+  cardAmount,
+  notes
+}) {
+  if (!isSupabaseConfigured || !supabase || !Array.isArray(orderIds) || orderIds.length === 0) return null;
+  try {
+    const { data, error } = await supabase.rpc('admin_settle_rider_orders', {
+      p_rider_id: riderId || null,
+      p_rider_name: riderName || 'Delivery Partner',
+      p_order_ids: orderIds,
+      p_cash_amount: Number(cashAmount || 0),
+      p_upi_amount: Number(upiAmount || 0),
+      p_card_amount: Number(cardAmount || 0),
+      p_notes: notes || ''
+    });
+    if (error || !data) return null;
+    return {
+      id: data.id,
+      riderId: data.rider_id,
+      riderName: data.rider_name,
+      cashAmount: Number(data.cash_amount || 0),
+      upiAmount: Number(data.upi_amount || 0),
+      cardAmount: Number(data.card_amount || 0),
+      orderIds: Array.isArray(data.order_ids) ? data.order_ids : [],
+      notes: data.notes || '',
+      createdAt: data.created_at
     };
   } catch {
-    return () => {};
+    return null;
   }
+}
+
+export async function fetchOrderEventsFromSupabase(orderId, token = null, isAdminOrStaff = false) {
+  if (!isSupabaseConfigured || !supabase || !orderId) return [];
+  try {
+    if (isAdminOrStaff) {
+      const { data, error } = await supabase
+        .from('order_events')
+        .select('*')
+        .eq('order_id', orderId)
+        .order('created_at', { ascending: true });
+      if (error || !Array.isArray(data)) return [];
+      return data.map((ev) => ({
+        id: ev.id,
+        eventType: ev.event_type,
+        note: ev.note,
+        createdAt: ev.created_at
+      }));
+    }
+    if (!token) return [];
+    const { data, error } = await supabase.rpc('get_customer_order_events', {
+      p_order_id: orderId,
+      p_token: token
+    });
+    if (error || !Array.isArray(data)) return [];
+    return data.map((ev) => ({
+      id: ev.id,
+      eventType: ev.event_type,
+      note: ev.note,
+      createdAt: ev.created_at
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function onPayloadWrapper(onUpdate) {
+  return (payload) => {
+    const row = payload?.new || payload?.old;
+    if (!row || ['staff', 'rider'].includes(String(row.role || '').toLowerCase())) {
+      onUpdate?.(payload);
+    }
+  };
 }

@@ -97,10 +97,11 @@ CREATE POLICY "Management can update staff profiles"
   USING (public.is_management_user())
   WITH CHECK (public.is_management_user());
 
--- 2. Extend store_settings with live store announcement & ensure default row exists
+-- 2. Extend store_settings with live store announcement & merchant UPI and ensure default row exists
 ALTER TABLE public.store_settings
   ADD COLUMN IF NOT EXISTS announcement_text text NOT NULL DEFAULT '🌾 Fresh organic harvest arrived! Express delivery available across Jubilee Hills & Banjara Hills.',
-  ADD COLUMN IF NOT EXISTS announcement_enabled boolean NOT NULL DEFAULT true;
+  ADD COLUMN IF NOT EXISTS announcement_enabled boolean NOT NULL DEFAULT true,
+  ADD COLUMN IF NOT EXISTS merchant_upi text NOT NULL DEFAULT 'abicharan07@axl';
 
 INSERT INTO public.store_settings (id)
 VALUES (1)
@@ -437,7 +438,7 @@ BEGIN
     p_delivery_type = 'Emergency',
     p_payment_method,
     'Unpaid (Collect at Doorstep)',
-    'abicharan07@axl',
+    coalesce(NULLIF(trim(v_settings.merchant_upi), ''), 'abicharan07@axl'),
     '',
     NULL,
     NULL,
@@ -614,7 +615,12 @@ BEGIN
     address = EXCLUDED.address,
     next_delivery = EXCLUDED.next_delivery,
     updated_at = now()
+  WHERE public.subscriptions.customer_access_token = p_token
   RETURNING * INTO v_sub;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Unauthorized or conflicting subscription update';
+  END IF;
 
   RETURN v_sub;
 END;
@@ -676,12 +682,16 @@ CREATE TABLE IF NOT EXISTS public.utility_transactions (
   provider text NOT NULL,
   account_number text NOT NULL,
   amount numeric NOT NULL CHECK (amount > 0),
+  customer_name text NOT NULL DEFAULT '',
   customer_phone text DEFAULT '',
   status text NOT NULL DEFAULT 'Submitted',
   reference_id text NOT NULL,
   customer_access_token text NOT NULL,
   created_at timestamp with time zone DEFAULT now() NOT NULL
 );
+
+ALTER TABLE public.utility_transactions
+  ADD COLUMN IF NOT EXISTS customer_name text NOT NULL DEFAULT '';
 
 ALTER TABLE public.utility_transactions ENABLE ROW LEVEL SECURITY;
 
@@ -691,13 +701,17 @@ CREATE POLICY "Management full access on utility_transactions"
   USING (public.is_management_user())
   WITH CHECK (public.is_management_user());
 
+DROP FUNCTION IF EXISTS public.create_utility_transaction(text, text, text, numeric, text, text);
+DROP FUNCTION IF EXISTS public.create_utility_transaction(text, text, text, numeric, text, text, text);
+
 CREATE OR REPLACE FUNCTION public.create_utility_transaction(
   p_service_type text,
   p_provider text,
   p_account_number text,
   p_amount numeric,
   p_customer_phone text,
-  p_token text
+  p_token text,
+  p_customer_name text DEFAULT ''::text
 ) RETURNS public.utility_transactions
   LANGUAGE plpgsql SECURITY DEFINER
   SET search_path TO 'public'
@@ -720,11 +734,12 @@ BEGIN
 
   INSERT INTO public.utility_transactions (
     id, service_type, provider, account_number, amount,
-    customer_phone, status, reference_id, customer_access_token
+    customer_name, customer_phone, status, reference_id, customer_access_token
   )
   VALUES (
     v_ref, p_service_type, trim(p_provider), trim(p_account_number),
-    p_amount, coalesce(trim(p_customer_phone), ''), 'Submitted', v_ref, p_token
+    p_amount, coalesce(NULLIF(trim(p_customer_name), ''), 'Customer'),
+    coalesce(trim(p_customer_phone), ''), 'Submitted', v_ref, p_token
   )
   RETURNING * INTO v_txn;
 
@@ -743,7 +758,7 @@ AS $$
   ORDER BY created_at DESC;
 $$;
 
-GRANT ALL ON FUNCTION public.create_utility_transaction(text, text, text, numeric, text, text) TO anon, authenticated, service_role;
+GRANT ALL ON FUNCTION public.create_utility_transaction(text, text, text, numeric, text, text, text) TO anon, authenticated, service_role;
 GRANT ALL ON FUNCTION public.get_customer_utility_transactions(text) TO anon, authenticated, service_role;
 
 -- Admin / staff order status update RPC (logs order_events and restores variant stock when cancelling)
@@ -784,7 +799,7 @@ BEGIN
     RAISE EXCEPTION 'Forbidden: order is not assigned to you';
   END IF;
 
-  -- Restore stock only on transition into Cancelled
+  -- Restore stock when cancelling OR re-deduct stock when restoring a cancelled order
   IF p_status = 'Cancelled' AND v_order.status <> 'Cancelled' THEN
     FOR v_item IN SELECT value FROM jsonb_array_elements(v_order.items)
     LOOP
@@ -806,6 +821,36 @@ BEGIN
               WHERE pv.product_id = p.id AND pv.unit = p.unit AND pv.is_active = true
               LIMIT 1
             ), p.stock + v_quantity)
+          )
+          WHERE p.id = v_product_id;
+        END IF;
+      END IF;
+    END LOOP;
+  ELSIF v_order.status = 'Cancelled' AND p_status <> 'Cancelled' THEN
+    FOR v_item IN SELECT value FROM jsonb_array_elements(v_order.items)
+    LOOP
+      v_variant_id := NULLIF(v_item->>'variantId', '')::uuid;
+      v_product_id := NULLIF(v_item->>'productId', '');
+      v_quantity := coalesce((v_item->>'quantity')::integer, 0);
+
+      IF v_variant_id IS NOT NULL AND v_quantity > 0 THEN
+        UPDATE public.product_variants
+        SET stock = stock - v_quantity, updated_at = v_now
+        WHERE id = v_variant_id AND stock >= v_quantity;
+
+        IF NOT FOUND THEN
+          RAISE EXCEPTION 'Insufficient stock to restore cancelled order';
+        END IF;
+
+        IF v_product_id IS NOT NULL THEN
+          UPDATE public.products p
+          SET stock = GREATEST(
+            0,
+            coalesce((
+              SELECT pv.stock FROM public.product_variants pv
+              WHERE pv.product_id = p.id AND pv.unit = p.unit AND pv.is_active = true
+              LIMIT 1
+            ), GREATEST(0, p.stock - v_quantity))
           )
           WHERE p.id = v_product_id;
         END IF;
@@ -853,6 +898,18 @@ BEGIN
   END;
   BEGIN
     ALTER PUBLICATION supabase_realtime ADD TABLE public.orders;
+  EXCEPTION WHEN duplicate_object THEN NULL;
+  END;
+  BEGIN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.subscriptions;
+  EXCEPTION WHEN duplicate_object THEN NULL;
+  END;
+  BEGIN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.utility_transactions;
+  EXCEPTION WHEN duplicate_object THEN NULL;
+  END;
+  BEGIN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.profiles;
   EXCEPTION WHEN duplicate_object THEN NULL;
   END;
 END $$;

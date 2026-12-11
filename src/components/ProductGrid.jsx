@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Search, Plus, Minus, Heart, Zap, Mic, Trash2, Settings } from 'lucide-react';
+import { Search, Plus, Minus, Heart, Zap, Mic, Trash2, Settings, Bell, Sparkles, CheckCircle2 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { getFrequentOrderItems } from '../utils/storeHelpers';
 
 export default function ProductGrid() {
   const {
@@ -25,22 +26,32 @@ export default function ProductGrid() {
     toggleManagerMode,
     isManagementUser,
     getProductVariants,
-    getItemQuantityInCart
+    getItemQuantityInCart,
+    orders,
+    stockAlerts,
+    requestRestockAlert,
+    restockedBannerItems,
+    dismissRestockedBanner
   } = useStore();
 
   const [selectedVariants, setSelectedVariants] = useState({});
   const [failedImages, setFailedImages] = useState({});
   const [isListening, setIsListening] = useState(false);
   const [showFavoritesOnly, setShowFavoritesOnly] = useState(false);
+  const [voiceNotice, setVoiceNotice] = useState('');
 
   const canAcceptOrders = isStoreOpen && !isHolidayClosed;
+  const frequentItems = getFrequentOrderItems(orders, products, 6);
 
   const handleVoiceSearch = () => {
+    setVoiceNotice('');
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      alert(language === 'te' 
-        ? 'మీ బ్రౌజర్‌లో వాయిస్ సెర్చ్ అందుబాటులో లేదు. దయచేసి Chrome లేదా Edge వాడండి.' 
-        : 'Voice search is not supported in this browser. Please use Google Chrome or Microsoft Edge.');
+      setVoiceNotice(
+        language === 'te'
+          ? 'మీ బ్రౌజర్‌లో వాయిస్ సెర్చ్ అందుబాటులో లేదు. దయచేసి Chrome లేదా Edge వాడండి.'
+          : 'Voice search is not supported in this browser. Please use Google Chrome or Microsoft Edge.'
+      );
       return;
     }
 
@@ -207,6 +218,87 @@ export default function ProductGrid() {
           )}
         </div>
       </div>
+
+      {voiceNotice && (
+        <div className="mb-3 p-2.5 bg-saffron-base/15 border border-saffron-base/40 rounded-xl text-xs font-semibold text-ink flex items-center justify-between">
+          <span>{voiceNotice}</span>
+          <button
+            type="button"
+            onClick={() => setVoiceNotice('')}
+            className="text-[11px] font-bold text-forest hover:underline ml-3 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {restockedBannerItems?.length > 0 && (
+        <div className="mb-4 p-3 bg-forest text-paper rounded-2xl text-xs font-semibold flex items-center justify-between gap-2 shadow-sm animate-fade-in">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-saffron-highlight shrink-0" />
+            <span>
+              Back in stock! {restockedBannerItems.map((item) => item.name).join(', ')} can now be added to your cart.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={dismissRestockedBanner}
+            className="px-2.5 py-1 bg-paper/15 hover:bg-paper/25 rounded-lg text-[11px] font-bold cursor-pointer shrink-0"
+          >
+            Got it
+          </button>
+        </div>
+      )}
+
+      {/* Buy Again Shelf (Frequent Customer Items) */}
+      {frequentItems.length > 0 && selectedCategory === 'all' && !searchQuery && !showFavoritesOnly && (
+        <div className="mb-5 p-3.5 bg-hero-gradient border border-hairline rounded-2xl space-y-2.5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5 text-xs font-serif font-bold text-ink">
+              <Sparkles className="w-3.5 h-3.5 text-saffron-base" />
+              <span>{language === 'te' ? 'మళ్ళీ కొనండి (మీ రెగ్యులర్ సరుకులు)' : 'Buy Again • Your Frequent Essentials'}</span>
+            </div>
+            <span className="text-[10px] text-ink-soft font-semibold">1-Tap Add</span>
+          </div>
+          <div className="flex items-center gap-2.5 overflow-x-auto pb-1 no-scrollbar">
+            {frequentItems.map(({ product, variant }) => {
+              const displayUnit = variant?.unit || product.unit;
+              const displayPrice = variant?.price ?? product.price;
+              const inCartQty = getItemQuantityInCart(product.id, displayUnit);
+              return (
+                <div
+                  key={`${product.id}-${displayUnit}`}
+                  className="shrink-0 w-44 p-2.5 bg-paper border border-hairline rounded-xl flex items-center justify-between gap-2 shadow-2xs"
+                >
+                  <div
+                    onClick={() => setSelectedProduct(product)}
+                    className="min-w-0 cursor-pointer flex-1"
+                  >
+                    <p className="font-serif font-bold text-[11px] text-ink truncate">
+                      {language === 'te' && product.nameTe ? product.nameTe : product.name}
+                    </p>
+                    <p className="text-[10px] text-ink-soft truncate">
+                      {displayUnit} • <strong className="text-ink font-mono">₹{displayPrice}</strong>
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!canAcceptOrders}
+                    onClick={() => addToCart(product, 1, variant)}
+                    className={`px-2 py-1.5 rounded-lg text-[10px] font-bold shrink-0 cursor-pointer ${
+                      canAcceptOrders
+                        ? 'bg-saffron-gradient text-ink hover:brightness-105'
+                        : 'bg-ink/10 text-ink-soft/50 cursor-not-allowed'
+                    }`}
+                  >
+                    {inCartQty > 0 ? `+1 (${inCartQty})` : '+ Add'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Empty Search Result */}
       {filteredProducts.length === 0 && (
@@ -452,10 +544,18 @@ export default function ProductGrid() {
                   </button>
                 ) : isOutOfStock ? (
                   <button
-                    disabled
-                    className="px-2.5 sm:px-3 py-2 min-h-[38px] bg-kumkum/10 text-kumkum opacity-60 rounded-xl text-[11px] sm:text-xs font-semibold border border-kumkum/20 cursor-not-allowed shrink-0"
+                    type="button"
+                    onClick={() => requestRestockAlert(product.id)}
+                    disabled={(stockAlerts || []).includes(product.id)}
+                    className={`px-2.5 sm:px-3 py-2 min-h-[38px] rounded-xl text-[10px] sm:text-xs font-bold border shrink-0 flex items-center gap-1 transition-colors cursor-pointer ${
+                      (stockAlerts || []).includes(product.id)
+                        ? 'bg-forest/10 text-forest border-forest/25 cursor-default'
+                        : 'bg-kumkum/10 hover:bg-kumkum/20 text-kumkum border-kumkum/30'
+                    }`}
+                    title="Get notified in-app when restocked"
                   >
-                    {t('outOfStock', 'Sold Out')}
+                    <Bell className="w-3 h-3" />
+                    <span>{(stockAlerts || []).includes(product.id) ? 'Alert Set' : 'Notify Me'}</span>
                   </button>
                 ) : cartQty > 0 ? (
                   <div className="flex items-center bg-forest text-paper rounded-xl shadow-xs overflow-hidden p-0.5 border border-hairline shrink-0 min-h-[38px]">

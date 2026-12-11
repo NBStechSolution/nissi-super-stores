@@ -332,7 +332,7 @@ const routes: Record<string, RouteHandler> = {
 
       const { data: existingOrder, error: fetchError } = await supabase
         .from("orders")
-        .select("id, assigned_rider_id")
+        .select("id, assigned_rider_id, status, items")
         .eq("id", orderId)
         .single();
 
@@ -345,6 +345,28 @@ const routes: Record<string, RouteHandler> = {
       }
 
       const nowIso = new Date().toISOString();
+      const orderItems = Array.isArray(existingOrder.items) ? existingOrder.items : [];
+
+      if (payload.status === "Cancelled" && existingOrder.status !== "Cancelled") {
+        for (const item of orderItems) {
+          const variantId = item?.variantId as string | undefined;
+          const quantity = Number(item?.quantity || 0);
+          if (variantId && quantity > 0) {
+            const { data: vRow } = await supabase
+              .from("product_variants")
+              .select("stock")
+              .eq("id", variantId)
+              .maybeSingle();
+            if (vRow) {
+              await supabase
+                .from("product_variants")
+                .update({ stock: Number(vRow.stock || 0) + quantity, updated_at: nowIso })
+                .eq("id", variantId);
+            }
+          }
+        }
+      }
+
       const updatePayload: Record<string, string | null> = {
         status: payload.status,
         updated_at: nowIso,
@@ -377,11 +399,29 @@ const routes: Record<string, RouteHandler> = {
         return jsonResponse({ ok: false, error: error.message }, { status: 500 });
       }
 
+      const effectiveRiderId = payload.rider_id ?? existingOrder.assigned_rider_id;
+      if (effectiveRiderId && (payload.status === "Delivered" || payload.status === "Cancelled")) {
+        const { count: activeCount } = await supabase
+          .from("orders")
+          .select("id", { count: "exact", head: true })
+          .eq("assigned_rider_id", effectiveRiderId)
+          .neq("id", orderId)
+          .not("status", "in", '("Delivered","Cancelled")');
+
+        if ((activeCount ?? 0) === 0) {
+          await supabase
+            .from("profiles")
+            .update({ status: "available", updated_at: nowIso })
+            .eq("id", effectiveRiderId)
+            .eq("status", "busy");
+        }
+      }
+
       await supabase.from("order_events").insert({
         order_id: orderId,
-        rider_id: payload.rider_id ?? existingOrder.assigned_rider_id ?? auth.userId,
+        rider_id: effectiveRiderId ?? auth.userId,
         note: payload.note || `Status updated to ${payload.status}`,
-        event_type: "status_update",
+        event_type: payload.status === "Cancelled" ? "order_cancelled" : "status_update",
         created_at: nowIso,
       });
 
@@ -544,16 +584,20 @@ const routes: Record<string, RouteHandler> = {
     try {
       const supabase = createServiceClient();
 
-      const [{ data: ridersData, error: ridersError }, { data: orderData, error: orderError }] = await Promise.all([
+      const statusList = Array.from(ALLOWED_ORDER_STATUSES);
+      const [{ data: ridersData, error: ridersError }, ...orderCounts] = await Promise.all([
         supabase.from("profiles").select("id, status, role").in("role", ["staff", "rider"]),
-        supabase.from("orders").select("id, status"),
+        ...statusList.map((st) =>
+          supabase.from("orders").select("id", { count: "exact", head: true }).eq("status", st)
+        ),
       ]);
 
-      if (ridersError || orderError) {
+      const countError = orderCounts.find((r) => r.error)?.error;
+      if (ridersError || countError) {
         return jsonResponse(
           {
             ok: false,
-            error: ridersError?.message ?? orderError?.message ?? "Failed to retrieve summary",
+            error: ridersError?.message ?? countError?.message ?? "Failed to retrieve summary",
           },
           { status: 500 }
         );
@@ -568,10 +612,10 @@ const routes: Record<string, RouteHandler> = {
         {} as Record<string, number>
       );
 
-      const orderSummary = (orderData ?? []).reduce(
-        (acc, order) => {
-          const key = order.status || "unknown";
-          acc[key] = (acc[key] ?? 0) + 1;
+      const orderSummary = statusList.reduce(
+        (acc, statusKey, idx) => {
+          const cnt = orderCounts[idx]?.count ?? 0;
+          if (cnt > 0) acc[statusKey] = cnt;
           return acc;
         },
         {} as Record<string, number>

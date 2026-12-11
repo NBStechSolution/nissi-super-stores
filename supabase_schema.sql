@@ -7,7 +7,10 @@
 -- RPC functions, and seed data live in:
 --   1. supabase/migrations/20261003120000_production_schema_baseline.sql
 --   2. supabase/migrations/20261210120000_complete_production_alignment.sql
---   3. supabase/seed.sql
+--   3. supabase/migrations/20261211120000_upgrades_zones_margin_gst_settlements.sql
+--   4. supabase/migrations/20261211130000_hardening_utr_events_stock_alerts.sql
+--   5. supabase/migrations/20261211140000_doorstep_qr_cod_emergency_fee.sql
+--   6. supabase/seed.sql
 --
 -- Apply migrations with Supabase CLI (`supabase db push`) or run those files
 -- in order inside the Supabase Dashboard SQL Editor.

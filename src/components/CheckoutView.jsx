@@ -10,7 +10,6 @@ import {
   ShieldCheck,
   Tag,
   Sparkles,
-  CreditCard,
   QrCode,
   Smartphone,
   Banknote,
@@ -18,14 +17,15 @@ import {
 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { useStore } from '../context/StoreContext';
+import {
+  checkDeliveryZone,
+  calculateCartTotals,
+  EMERGENCY_DELIVERY_FEE
+} from '../utils/storeHelpers';
 
 export default function CheckoutView() {
   const {
     cart,
-    cartSubtotal,
-    deliveryFee,
-    amountNeededForFreeDelivery,
-    grandTotal,
     appliedCoupon,
     couponError,
     applyCoupon,
@@ -44,7 +44,12 @@ export default function CheckoutView() {
     savedAddresses,
     isHolidayClosed,
     holidayReason,
-    normalWindow
+    normalWindow,
+    deliveryZones,
+    enforceDeliveryZones,
+    setSelectedDeliveryPincode,
+    selectedDeliveryType,
+    setSelectedDeliveryType
   } = useStore();
 
   const extractPincodeFromAddress = (address = '') => {
@@ -62,13 +67,31 @@ export default function CheckoutView() {
   const [formError, setFormError] = useState('');
   const [isSubmittingOrder, setIsSubmittingOrder] = useState(false);
 
-  const [deliveryType, setDeliveryType] = useState('Normal');
-  const [paymentMethod, setPaymentMethod] = useState('Doorstep_UPI'); // 'Doorstep_UPI' | 'COD' | 'Card'
+  const [localDeliveryType, setLocalDeliveryType] = useState('Normal');
+  const deliveryType = selectedDeliveryType || localDeliveryType;
+  const handleSelectDeliveryType = (nextType) => {
+    setLocalDeliveryType(nextType);
+    if (setSelectedDeliveryType) {
+      setSelectedDeliveryType(nextType);
+    }
+  };
+  const [paymentMethod, setPaymentMethod] = useState('Doorstep_UPI'); // 'Doorstep_UPI' | 'COD'
   const [tooltipMessage, setTooltipMessage] = useState(null);
   const [couponCodeInput, setCouponCodeInput] = useState('');
 
+  const zoneStatus = checkDeliveryZone(formData.pincode, deliveryZones, enforceDeliveryZones);
   const canPlaceOrder = isStoreOpen && !isHolidayClosed;
-  const isEmergencyFeasible = canPlaceOrder && emergencyAvailable && staffAvailable;
+  const isEmergencyFeasible =
+    canPlaceOrder && emergencyAvailable && staffAvailable && zoneStatus.emergencyEnabled;
+  const effectiveDeliveryType = isEmergencyFeasible ? deliveryType : 'Normal';
+
+  const {
+    cartSubtotal,
+    deliveryFee,
+    emergencyFee,
+    amountNeededForFreeDelivery,
+    grandTotal
+  } = calculateCartTotals(cart, appliedCoupon?.code || null, zoneStatus, effectiveDeliveryType);
 
   const getEmergencyUnavailableReason = () => {
     if (!isStoreOpen || isHolidayClosed) {
@@ -78,6 +101,9 @@ export default function CheckoutView() {
     }
     if (!emergencyAvailable) return 'Emergency 15-min delivery paused due to heavy weather / traffic.';
     if (!staffAvailable) return 'All delivery riders are currently on active orders.';
+    if (!zoneStatus.emergencyEnabled) {
+      return `15-min express is currently disabled for ${zoneStatus.areaName}.`;
+    }
     return '';
   };
 
@@ -124,20 +150,22 @@ export default function CheckoutView() {
       return;
     }
 
+    const submitZone = checkDeliveryZone(pincodeDigits, deliveryZones, enforceDeliveryZones);
+    if (!submitZone.allowed) {
+      setFormError(submitZone.reason || 'Delivery is currently unavailable for this PIN code.');
+      return;
+    }
+
     setIsSubmittingOrder(true);
 
     const selectedMethodLabel =
-      paymentMethod === 'Doorstep_UPI'
-        ? 'Doorstep UPI Scanner'
-        : paymentMethod === 'Card'
-        ? 'Card on Delivery (POS Swipe)'
-        : 'Cash on Delivery (COD)';
+      paymentMethod === 'COD' ? 'Cash on Delivery (COD)' : 'Doorstep UPI Scanner';
 
     try {
       const result = await createOrder({
         ...formData,
         pincode: pincodeDigits,
-        deliveryType,
+        deliveryType: effectiveDeliveryType,
         paymentMethod: selectedMethodLabel,
         paymentStatus: 'Unpaid (Collect at Doorstep)'
       });
@@ -233,13 +261,17 @@ export default function CheckoutView() {
                       <button
                         key={addr.id}
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          const pin = extractPincodeFromAddress(addr.address) || formData.pincode;
                           setFormData((prev) => ({
                             ...prev,
                             address: addr.address,
-                            pincode: extractPincodeFromAddress(addr.address) || prev.pincode
-                          }))
-                        }
+                            pincode: pin
+                          }));
+                          if (setSelectedDeliveryPincode && pin.length === 6) {
+                            setSelectedDeliveryPincode(pin);
+                          }
+                        }}
                         className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-all text-left cursor-pointer ${
                           formData.address === addr.address
                             ? 'bg-forest text-paper border-forest'
@@ -303,11 +335,32 @@ export default function CheckoutView() {
                   inputMode="numeric"
                   placeholder="e.g. 500033"
                   value={formData.pincode}
-                  onChange={(e) =>
-                    setFormData({ ...formData, pincode: e.target.value.replace(/\D/g, '').slice(0, 6) })
-                  }
+                  onChange={(e) => {
+                    const nextPin = e.target.value.replace(/\D/g, '').slice(0, 6);
+                    setFormData({ ...formData, pincode: nextPin });
+                    if (setSelectedDeliveryPincode && nextPin.length === 6) {
+                      setSelectedDeliveryPincode(nextPin);
+                    }
+                  }}
                   className="w-full px-3 py-2.5 bg-paper rounded-xl border border-hairline text-ink font-mono placeholder:text-ink-soft/40 focus:outline-none focus:border-forest text-xs"
                 />
+                {formData.pincode.replace(/\D/g, '').length === 6 && (
+                  <p
+                    className={`mt-1.5 text-[11px] font-semibold flex items-center gap-1.5 ${
+                      zoneStatus.allowed ? 'text-forest' : 'text-kumkum'
+                    }`}
+                  >
+                    {zoneStatus.allowed ? (
+                      <>
+                        <span>✓ {zoneStatus.areaName}</span>
+                        <span>• Est. {zoneStatus.estimatedMins} mins express</span>
+                        <span>• Free over ₹{zoneStatus.freeDeliveryMin}</span>
+                      </>
+                    ) : (
+                      <span>✕ {zoneStatus.reason}</span>
+                    )}
+                  </p>
+                )}
               </div>
             </div>
           </div>
@@ -320,7 +373,9 @@ export default function CheckoutView() {
                 <span>Select Delivery Option</span>
               </span>
               <span className="text-xs font-sans font-semibold text-forest bg-forest/10 px-2.5 py-0.5 rounded-full border border-forest/20">
-                {deliveryFee === 0 ? 'FREE Delivery' : '₹10 Delivery Fee'}
+                {deliveryFee === 0 && emergencyFee === 0
+                  ? 'FREE Delivery'
+                  : `₹${deliveryFee + emergencyFee} Delivery Total`}
               </span>
             </h2>
 
@@ -328,9 +383,9 @@ export default function CheckoutView() {
 
               {/* Normal Delivery Card */}
               <div
-                onClick={() => setDeliveryType('Normal')}
+                onClick={() => handleSelectDeliveryType('Normal')}
                 className={`p-4 rounded-2xl border-2 cursor-pointer transition-all ${
-                  deliveryType === 'Normal'
+                  effectiveDeliveryType === 'Normal'
                     ? 'bg-paper border-forest shadow-md'
                     : 'bg-paper/50 border-hairline hover:border-forest/40'
                 }`}
@@ -342,19 +397,24 @@ export default function CheckoutView() {
                   <input
                     type="radio"
                     name="deliveryType"
-                    checked={deliveryType === 'Normal'}
-                    onChange={() => setDeliveryType('Normal')}
+                    checked={effectiveDeliveryType === 'Normal'}
+                    onChange={() => handleSelectDeliveryType('Normal')}
                     className="accent-forest w-4 h-4"
                   />
                 </div>
-                <h3 className="font-serif font-bold text-sm text-ink">Normal Slot Delivery</h3>
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-serif font-bold text-sm text-ink">Normal Slot Delivery</h3>
+                  <span className="text-[10px] font-bold bg-forest/10 text-forest px-2 py-0.5 rounded-full">
+                    ₹0 Extra
+                  </span>
+                </div>
                 <p className="text-xs text-forest font-semibold mt-1">{normalWindow || '2:15 PM – 5:15 PM Slot'}</p>
                 <p className="text-[11px] text-ink-soft font-sans mt-1">
-                  Scheduled afternoon delivery for daily essentials.
+                  Scheduled afternoon delivery. Free standard shipping over ₹{zoneStatus.freeDeliveryMin}.
                 </p>
               </div>
 
-              {/* Emergency Delivery Card */}
+              {/* Emergency Delivery Card (Pay ₹10 Express Charge) */}
               <div
                 onMouseEnter={() => {
                   if (!isEmergencyFeasible) {
@@ -364,13 +424,13 @@ export default function CheckoutView() {
                 onMouseLeave={() => setTooltipMessage(null)}
                 onClick={() => {
                   if (isEmergencyFeasible) {
-                    setDeliveryType('Emergency');
+                    handleSelectDeliveryType('Emergency');
                   }
                 }}
                 className={`relative p-4 rounded-2xl border-2 transition-all ${
                   !isEmergencyFeasible
                     ? 'bg-paper/30 border-hairline/50 opacity-60 cursor-not-allowed'
-                    : deliveryType === 'Emergency'
+                    : effectiveDeliveryType === 'Emergency'
                     ? 'bg-paper border-kumkum shadow-md'
                     : 'bg-paper/50 border-hairline hover:border-kumkum/40 cursor-pointer'
                 }`}
@@ -383,26 +443,30 @@ export default function CheckoutView() {
                     type="radio"
                     name="deliveryType"
                     disabled={!isEmergencyFeasible}
-                    checked={deliveryType === 'Emergency'}
-                    onChange={() => isEmergencyFeasible && setDeliveryType('Emergency')}
+                    checked={effectiveDeliveryType === 'Emergency'}
+                    onChange={() => isEmergencyFeasible && handleSelectDeliveryType('Emergency')}
                     className="accent-kumkum w-4 h-4"
                   />
                 </div>
 
-                <div className="flex items-center gap-1">
+                <div className="flex items-center justify-between gap-1 flex-wrap">
                   <h3 className="font-serif font-bold text-sm text-ink">Emergency Delivery</h3>
                   <span className="text-[10px] font-bold bg-kumkum text-paper px-2 py-0.5 rounded-full animate-pulse">
-                    15-Min SLA
+                    {zoneStatus.estimatedMins}-Min • +₹{EMERGENCY_DELIVERY_FEE}
                   </span>
                 </div>
-                <p className="text-xs text-kumkum font-semibold mt-1">Target within 15 Minutes</p>
+                <p className="text-xs text-kumkum font-semibold mt-1">
+                  Need Emergency Delivery? Pay ₹{EMERGENCY_DELIVERY_FEE} extra
+                </p>
                 <p className="text-[11px] text-ink-soft font-sans mt-1">
-                  Priority express rider assigned immediately.
+                  {isEmergencyFeasible
+                    ? `Immediate priority dispatch within ${zoneStatus.estimatedMins} mins (+₹${EMERGENCY_DELIVERY_FEE} express charge).`
+                    : getEmergencyUnavailableReason()}
                 </p>
 
-                {/* Why Unavailable Tooltip */}
+                {/* Why Unavailable Tooltip (desktop extra emphasis) */}
                 {!isEmergencyFeasible && tooltipMessage && (
-                  <div className="absolute inset-x-2 -bottom-10 z-20 bg-ink text-paper p-2 rounded-xl text-[10px] shadow-lg flex items-center gap-1.5 border border-hairline">
+                  <div className="hidden sm:flex absolute inset-x-2 -bottom-10 z-20 bg-ink text-paper p-2 rounded-xl text-[10px] shadow-lg items-center gap-1.5 border border-hairline">
                     <Info className="w-3.5 h-3.5 text-saffron-highlight shrink-0" />
                     <span>{tooltipMessage}</span>
                   </div>
@@ -410,9 +474,45 @@ export default function CheckoutView() {
               </div>
 
             </div>
+
+            {/* Dedicated Highlight Banner for Emergency ₹10 Section */}
+            <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-xs ${
+              effectiveDeliveryType === 'Emergency'
+                ? 'bg-kumkum/10 border-kumkum/35 text-ink'
+                : 'bg-paper border-hairline text-ink-soft'
+            }`}>
+              <div className="flex items-center gap-2.5">
+                <Zap className={`w-4 h-4 shrink-0 ${effectiveDeliveryType === 'Emergency' ? 'text-kumkum fill-kumkum' : 'text-saffron-base'}`} />
+                <div>
+                  <span className="font-bold text-ink block">
+                    Emergency 15-Minute Express Option (+₹{EMERGENCY_DELIVERY_FEE})
+                  </span>
+                  <span className="text-[11px]">
+                    {effectiveDeliveryType === 'Emergency'
+                      ? `Applied: ₹${EMERGENCY_DELIVERY_FEE} priority express fee added to your order total.`
+                      : `Toggle on anytime above if you need urgent ${zoneStatus.estimatedMins}-minute delivery for ₹${EMERGENCY_DELIVERY_FEE}.`}
+                  </span>
+                </div>
+              </div>
+              {isEmergencyFeasible && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleSelectDeliveryType(effectiveDeliveryType === 'Emergency' ? 'Normal' : 'Emergency')
+                  }
+                  className={`px-3 py-1.5 rounded-xl text-[11px] font-bold shrink-0 cursor-pointer transition-colors ${
+                    effectiveDeliveryType === 'Emergency'
+                      ? 'bg-kumkum text-paper'
+                      : 'bg-saffron-gradient text-ink'
+                  }`}
+                >
+                  {effectiveDeliveryType === 'Emergency' ? 'Selected (+₹10)' : 'Need Now (+₹10)'}
+                </button>
+              )}
+            </div>
           </div>
 
-          {/* 3. Upgraded Payment Method & Dynamic Multi-Mode UPI */}
+          {/* 3. Payment Method: Strictly Doorstep QR & Cash on Delivery */}
           <div id="payment-section" className="bg-cardcream border border-hairline rounded-crate p-5 shadow-xs space-y-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -427,9 +527,9 @@ export default function CheckoutView() {
               </span>
             </div>
 
-            {/* Payment Method Cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-              {/* Option 1: Doorstep UPI Scanner (Recommended) */}
+            {/* Payment Method Cards (Doorstep QR & COD Only) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              {/* Option 1: Doorstep QR Scanner (Recommended) */}
               <label className={`p-3.5 bg-paper rounded-2xl border transition-all flex flex-col justify-between gap-2 cursor-pointer ${
                 paymentMethod === 'Doorstep_UPI'
                   ? 'border-forest ring-2 ring-forest/20 shadow-xs'
@@ -444,12 +544,12 @@ export default function CheckoutView() {
                       onChange={() => setPaymentMethod('Doorstep_UPI')}
                       className="accent-forest w-4 h-4"
                     />
-                    <span className="font-bold text-ink">Doorstep UPI QR</span>
+                    <span className="font-bold text-ink">Doorstep QR Scanner</span>
                   </div>
-                  <span className="text-[9px] font-bold bg-forest text-paper px-1.5 py-0.5 rounded">RECOMMENDED</span>
+                  <QrCode className="w-4 h-4 text-forest" />
                 </div>
                 <p className="text-[10px] text-ink-soft leading-tight">
-                  Scan store QR on rider's phone via PhonePe/GPay/Paytm upon delivery
+                  Scan store QR on rider&apos;s phone via PhonePe / GPay / Paytm / BHIM upon delivery
                 </p>
               </label>
 
@@ -468,36 +568,12 @@ export default function CheckoutView() {
                       onChange={() => setPaymentMethod('COD')}
                       className="accent-forest w-4 h-4"
                     />
-                    <span className="font-bold text-ink">Cash on Delivery</span>
+                    <span className="font-bold text-ink">Cash on Delivery (COD)</span>
                   </div>
-                  <Banknote className="w-3.5 h-3.5 text-ink-soft" />
+                  <Banknote className="w-4 h-4 text-ink-soft" />
                 </div>
                 <p className="text-[10px] text-ink-soft leading-tight">
-                  Pay cash directly to delivery partner upon arrival
-                </p>
-              </label>
-
-              {/* Option 3: Card on Delivery */}
-              <label className={`p-3.5 bg-paper rounded-2xl border transition-all flex flex-col justify-between gap-2 cursor-pointer ${
-                paymentMethod === 'Card'
-                  ? 'border-forest ring-2 ring-forest/20 shadow-xs'
-                  : 'border-hairline hover:border-forest/40'
-              }`}>
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="radio"
-                      name="payment"
-                      checked={paymentMethod === 'Card'}
-                      onChange={() => setPaymentMethod('Card')}
-                      className="accent-forest w-4 h-4"
-                    />
-                    <span className="font-bold text-ink">Card on Delivery</span>
-                  </div>
-                  <CreditCard className="w-3.5 h-3.5 text-ink-soft" />
-                </div>
-                <p className="text-[10px] text-ink-soft leading-tight">
-                  Rider brings wireless POS swipe machine (Visa/MC/RuPay)
+                  Pay exact cash directly to delivery partner upon arrival
                 </p>
               </label>
             </div>
@@ -511,8 +587,8 @@ export default function CheckoutView() {
                       <QrCode className="w-4 h-4" />
                     </div>
                     <div>
-                      <h4 className="font-bold text-xs text-ink">Pay at Doorstep via Store Scanner</h4>
-                      <p className="text-[10px] text-ink-soft">No advance payment needed • Scan rider's phone on delivery</p>
+                      <h4 className="font-bold text-xs text-ink">Pay at Doorstep via Store QR Scanner</h4>
+                      <p className="text-[10px] text-ink-soft">No advance payment needed • Scan rider&apos;s phone on delivery</p>
                     </div>
                   </div>
                   <span className="text-[10px] font-bold text-forest bg-forest/10 px-2 py-0.5 rounded-full border border-forest/20">
@@ -535,7 +611,7 @@ export default function CheckoutView() {
 
                 <div className="flex items-center gap-2 text-[10px] text-ink-soft px-1">
                   <Smartphone className="w-3 h-3 text-forest" />
-                  <span>Compatible with PhonePe, Google Pay, Paytm, BHIM & all UPI apps</span>
+                  <span>Compatible with PhonePe, Google Pay, Paytm, BHIM &amp; all UPI apps</span>
                 </div>
               </div>
             )}
@@ -548,18 +624,6 @@ export default function CheckoutView() {
                 </p>
                 <p className="text-[11px] text-ink-soft leading-relaxed">
                   Please keep exact cash of <strong className="text-forest font-mono">₹{grandTotal}</strong> ready for the delivery partner upon arrival at your doorstep.
-                </p>
-              </div>
-            )}
-
-            {paymentMethod === 'Card' && (
-              <div className="p-4 bg-paper border border-hairline rounded-2xl text-xs space-y-1.5 animate-fade-in">
-                <p className="font-bold text-ink flex items-center gap-1.5">
-                  <CreditCard className="w-4 h-4 text-forest" />
-                  <span>Card on Delivery</span>
-                </p>
-                <p className="text-[11px] text-ink-soft leading-relaxed">
-                  Delivery partner will carry a secure wireless POS swipe machine. Accepts Visa, Mastercard, RuPay cards and contactless NFC.
                 </p>
               </div>
             )}
@@ -580,7 +644,7 @@ export default function CheckoutView() {
                   animate={{ scale: 1, opacity: 1 }}
                   className="px-2.5 py-1 bg-kumkum text-paper rounded-full text-xs font-bold shadow-sm flex items-center gap-1"
                 >
-                  <Zap className="w-3 h-3 fill-paper" /> Priority Order
+                  <Zap className="w-3 h-3 fill-paper" /> Emergency (+₹{EMERGENCY_DELIVERY_FEE})
                 </motion.span>
               ) : (
                 <span className="px-2.5 py-1 bg-forest/10 text-forest rounded-full text-xs font-semibold">
@@ -679,11 +743,21 @@ export default function CheckoutView() {
                   <Tag className="w-3 h-3 text-saffron-base" />
                 </span>
                 {deliveryFee > 0 ? (
-                  <span className="font-mono font-bold text-kumkum">+₹10 (Under ₹199)</span>
+                  <span className="font-mono font-bold text-kumkum">+₹{deliveryFee} (Under ₹{zoneStatus.freeDeliveryMin})</span>
                 ) : (
                   <span className="font-mono font-bold text-forest">₹0 (FREE)</span>
                 )}
               </div>
+
+              {emergencyFee > 0 && (
+                <div className="flex justify-between items-center text-kumkum font-semibold">
+                  <span className="flex items-center gap-1">
+                    <Zap className="w-3 h-3 fill-kumkum" />
+                    <span>Emergency Delivery Fee</span>
+                  </span>
+                  <span className="font-mono font-bold">+₹{emergencyFee}</span>
+                </div>
+              )}
 
               {amountNeededForFreeDelivery > 0 && (
                 <div className="p-2 bg-saffron-base/10 border border-saffron-base/30 rounded-lg text-[11px] text-ink font-medium">
@@ -708,19 +782,21 @@ export default function CheckoutView() {
             {/* Submit Action */}
             <button
               type="submit"
-              disabled={cart.length === 0 || isSubmittingOrder || !canPlaceOrder}
+              disabled={cart.length === 0 || isSubmittingOrder || !canPlaceOrder || !zoneStatus.allowed}
               className={`w-full py-4 rounded-xl font-bold text-sm shadow-md transition-all flex items-center justify-center gap-2 ${
-                !canPlaceOrder
+                !canPlaceOrder || !zoneStatus.allowed
                   ? 'bg-ink/15 text-ink-soft cursor-not-allowed'
                   : isSubmittingOrder
                   ? 'bg-forest text-paper cursor-wait'
-                  : deliveryType === 'Emergency'
+                  : effectiveDeliveryType === 'Emergency'
                   ? 'bg-kumkum hover:bg-kumkum/90 text-paper active:scale-[0.99]'
                   : 'bg-saffron-gradient hover:brightness-105 text-ink active:scale-[0.99]'
               }`}
             >
               {!canPlaceOrder ? (
                 <span>Store Currently Closed</span>
+              ) : !zoneStatus.allowed ? (
+                <span>Outside Serviceable PIN Zone</span>
               ) : isSubmittingOrder ? (
                 <>
                   <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
@@ -728,7 +804,7 @@ export default function CheckoutView() {
                 </>
               ) : (
                 <span>
-                  Place Order • ₹{grandTotal} ({paymentMethod === 'Doorstep_UPI' ? 'Pay at Doorstep via QR' : paymentMethod === 'Card' ? 'Card on Delivery' : 'Cash on Delivery'})
+                  Place Order • ₹{grandTotal} ({paymentMethod === 'COD' ? 'Cash on Delivery' : 'Pay at Doorstep via QR'})
                 </span>
               )}
             </button>
@@ -749,19 +825,21 @@ export default function CheckoutView() {
           </div>
           <button
             type="submit"
-            disabled={cart.length === 0 || isSubmittingOrder || !canPlaceOrder}
+            disabled={cart.length === 0 || isSubmittingOrder || !canPlaceOrder || !zoneStatus.allowed}
             className={`py-3 px-6 rounded-xl font-bold text-xs shadow-md transition-all flex items-center gap-2 ${
-              !canPlaceOrder
+              !canPlaceOrder || !zoneStatus.allowed
                 ? 'bg-ink/15 text-ink-soft cursor-not-allowed'
                 : isSubmittingOrder
                 ? 'bg-forest text-paper cursor-wait'
-                : deliveryType === 'Emergency'
+                : effectiveDeliveryType === 'Emergency'
                 ? 'bg-kumkum text-paper'
                 : 'bg-saffron-gradient text-ink'
             }`}
           >
             {!canPlaceOrder ? (
               <span>Store Closed</span>
+            ) : !zoneStatus.allowed ? (
+              <span>PIN Unsupported</span>
             ) : isSubmittingOrder ? (
               <>
                 <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />

@@ -34,7 +34,7 @@ export default function UtilityServicesModal() {
   const [dthAmount, setDthAmount] = useState('349');
 
   const [mobileNumber, setMobileNumber] = useState('');
-  const [mobileOperator, setMobileOperator] = useState('Jio / Airtel / Vi Prepaid');
+  const [mobileOperator, setMobileOperator] = useState('Jio Prepaid');
   const [mobileAmount, setMobileAmount] = useState('299');
 
   const [isProcessing, setIsProcessing] = useState(false);
@@ -364,18 +364,33 @@ export default function UtilityServicesModal() {
                 </div>
 
                 <div>
-                  <label className="block font-semibold text-ink-soft mb-1">Select Plan</label>
-                  <select
+                  <label className="block font-semibold text-ink-soft mb-1">Quick Plans</label>
+                  <div className="flex flex-wrap gap-1.5 mb-2">
+                    {MOBILE_PLANS.map((plan) => (
+                      <button
+                        key={plan.amount}
+                        type="button"
+                        onClick={() => setMobileAmount(plan.amount)}
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors ${
+                          mobileAmount === plan.amount
+                            ? 'bg-forest text-paper border-forest'
+                            : 'bg-cardcream text-ink border-hairline hover:border-forest/40'
+                        }`}
+                      >
+                        ₹{plan.amount}
+                      </button>
+                    ))}
+                  </div>
+                  <label className="block font-semibold text-ink-soft mb-1">Recharge Amount (₹)</label>
+                  <input
+                    type="number"
+                    required
+                    min="10"
                     value={mobileAmount}
                     onChange={(e) => setMobileAmount(e.target.value)}
-                    className="w-full p-2.5 bg-cardcream rounded-xl border border-hairline text-ink font-semibold focus:outline-none"
-                  >
-                    {MOBILE_PLANS.map((plan) => (
-                      <option key={plan.amount} value={plan.amount}>
-                        {plan.label}
-                      </option>
-                    ))}
-                  </select>
+                    placeholder="Enter plan amount"
+                    className="w-full p-2.5 bg-cardcream rounded-xl border border-hairline text-forest font-mono font-bold text-base focus:outline-none focus:border-forest"
+                  />
                 </div>
               </div>
             )}

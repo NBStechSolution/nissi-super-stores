@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, Calendar, Clock, Plus, Minus, CheckCircle, PauseCircle, PlayCircle, Trash2, Sparkles, ShieldCheck, Sun } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { toLocalDateIso } from '../utils/storeHelpers';
 
 export default function SubscriptionsModal() {
   const {
@@ -12,19 +13,32 @@ export default function SubscriptionsModal() {
     addSubscription,
     toggleSubscriptionStatus,
     cancelSubscription,
+    toggleSubscriptionSkipDate,
     products,
     savedAddresses,
-    language
+    language,
+    isLoggedIn,
+    setIsLoginOpen,
+    setLoginPromptMessage,
+    getProductVariants
   } = useStore();
 
   const [activeTab, setActiveTab] = useState(() => (subscriptionTargetProduct?.id ? 'create' : 'list'));
   const [selectedProductId, setSelectedProductId] = useState(
     () => subscriptionTargetProduct?.id || 'prod-3'
   );
+  const [selectedVariantUnit, setSelectedVariantUnit] = useState(
+    () => subscriptionTargetProduct?.unit || ''
+  );
   const [quantity, setQuantity] = useState(1);
   const [frequency, setFrequency] = useState('Daily');
   const [draftAddress, setDraftAddress] = useState(null);
   const [successToast, setSuccessToast] = useState('');
+  const [errorToast, setErrorToast] = useState('');
+
+  const tomorrowDate = new Date();
+  tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+  const tomorrowIso = toLocalDateIso(tomorrowDate);
 
   const deliveryAddress = draftAddress ?? (savedAddresses[0]?.address || '');
 
@@ -44,18 +58,40 @@ export default function SubscriptionsModal() {
 
   const selectedProductObj =
     products.find((p) => p.id === selectedProductId) || morningEssentials[0] || products[0];
+  const productVariants = selectedProductObj ? getProductVariants(selectedProductObj) : [];
+  const activeVariant =
+    productVariants.find((v) => v.unit === selectedVariantUnit) ||
+    productVariants[0] ||
+    (selectedProductObj
+      ? { unit: selectedProductObj.unit, price: selectedProductObj.price }
+      : null);
+  const effectivePrice = Number(activeVariant?.price ?? selectedProductObj?.price ?? 0);
 
   const handleCreate = async (e) => {
     e.preventDefault();
+    setErrorToast('');
     if (!selectedProductObj) return;
 
-    await addSubscription({
+    if (!isLoggedIn) {
+      setLoginPromptMessage('Please sign in with your mobile number to activate Morning Essentials Pass.');
+      setIsSubscriptionModalOpen(false);
+      setIsLoginOpen(true);
+      return;
+    }
+
+    const created = await addSubscription({
       product: selectedProductObj,
+      selectedVariant: activeVariant,
       quantity,
       frequency,
       deliveryTime: '06:30 AM',
       address: deliveryAddress || savedAddresses[0]?.address || 'Doorstep Delivery'
     });
+
+    if (!created) {
+      setErrorToast('Unable to save your subscription right now. Please try again.');
+      return;
+    }
 
     setSuccessToast(`Morning subscription for ${selectedProductObj.name} confirmed!`);
     setTimeout(() => {
@@ -139,6 +175,12 @@ export default function SubscriptionsModal() {
           </div>
         )}
 
+        {errorToast && (
+          <div className="p-3 bg-kumkum/10 border border-kumkum/30 text-kumkum text-xs font-semibold rounded-xl animate-fade-in">
+            {errorToast}
+          </div>
+        )}
+
         {/* Tab 1: Active Subscriptions List */}
         {activeTab === 'list' && (
           <div className="space-y-3">
@@ -198,6 +240,27 @@ export default function SubscriptionsModal() {
                             {sub.nextDelivery || sub.deliveryTime}
                           </span>
                         </div>
+                        {isActive && (
+                          <div className="pt-1 flex items-center gap-2 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setErrorToast('');
+                                const ok = await toggleSubscriptionSkipDate(sub.id, tomorrowIso);
+                                if (!ok) setErrorToast('Could not update tomorrow skip status.');
+                              }}
+                              className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border cursor-pointer transition-colors ${
+                                (sub.skippedDates || []).includes(tomorrowIso)
+                                  ? 'bg-saffron-base/25 text-ink border-saffron-base'
+                                  : 'bg-paper hover:bg-cardcream text-ink-soft border-hairline'
+                              }`}
+                            >
+                              {(sub.skippedDates || []).includes(tomorrowIso)
+                                ? `✓ Skipping Tomorrow (${tomorrowIso}) • Undo`
+                                : 'Skip Tomorrow'}
+                            </button>
+                          </div>
+                        )}
                         {sub.address && (
                           <p className="text-[10px] text-ink-soft/80 truncate max-w-[260px]">
                             📍 {sub.address}
@@ -208,7 +271,11 @@ export default function SubscriptionsModal() {
                       {/* Action buttons */}
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
-                          onClick={() => toggleSubscriptionStatus(sub.id)}
+                          onClick={async () => {
+                            setErrorToast('');
+                            const ok = await toggleSubscriptionStatus(sub.id);
+                            if (!ok) setErrorToast('Could not update subscription status.');
+                          }}
                           className={`p-2 rounded-xl border text-xs font-semibold transition-colors ${
                             isActive
                               ? 'bg-cardcream hover:bg-paper text-ink border-hairline'
@@ -219,7 +286,11 @@ export default function SubscriptionsModal() {
                           {isActive ? <PauseCircle className="w-4 h-4" /> : <PlayCircle className="w-4 h-4" />}
                         </button>
                         <button
-                          onClick={() => cancelSubscription(sub.id)}
+                          onClick={async () => {
+                            setErrorToast('');
+                            const ok = await cancelSubscription(sub.id);
+                            if (!ok) setErrorToast('Could not cancel subscription.');
+                          }}
                           className="p-2 bg-kumkum/10 hover:bg-kumkum/20 text-kumkum rounded-xl border border-kumkum/20 transition-colors"
                           title="Cancel Subscription"
                         >
@@ -259,7 +330,10 @@ export default function SubscriptionsModal() {
                   return (
                     <div
                       key={prod.id}
-                      onClick={() => setSelectedProductId(prod.id)}
+                      onClick={() => {
+                        setSelectedProductId(prod.id);
+                        setSelectedVariantUnit(prod.unit || '');
+                      }}
                       className={`p-2.5 rounded-xl border cursor-pointer transition-all flex items-center gap-2 ${
                         isChosen
                           ? 'bg-forest/10 border-forest text-ink ring-2 ring-forest/30'
@@ -280,6 +354,31 @@ export default function SubscriptionsModal() {
                 })}
               </div>
             </div>
+
+            {productVariants.length > 1 && (
+              <div>
+                <label className="block text-[11px] font-bold text-ink mb-1">Select Pack Size:</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {productVariants.map((variant) => {
+                    const isActiveVar = activeVariant?.unit === variant.unit;
+                    return (
+                      <button
+                        key={variant.unit}
+                        type="button"
+                        onClick={() => setSelectedVariantUnit(variant.unit)}
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-all cursor-pointer ${
+                          isActiveVar
+                            ? 'bg-forest text-paper border-forest'
+                            : 'bg-cardcream text-ink border-hairline hover:border-forest/40'
+                        }`}
+                      >
+                        {variant.unit} • ₹{variant.price}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Quantity Stepper & Frequency */}
             <div className="grid grid-cols-2 gap-3">
@@ -350,7 +449,7 @@ export default function SubscriptionsModal() {
               className="w-full py-3 bg-saffron-gradient text-ink font-bold rounded-xl text-sm shadow-md hover:brightness-105 transition-all flex items-center justify-center gap-2"
             >
               <Sparkles className="w-4 h-4" />
-              <span>Confirm Morning Delivery (₹{selectedProductObj.price * quantity} / day)</span>
+              <span>Confirm Morning Delivery (₹{effectivePrice * quantity} / day)</span>
             </button>
           </form>
         )}

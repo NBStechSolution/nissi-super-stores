@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import {
   MapPin,
@@ -13,9 +13,15 @@ import {
   QrCode,
   X,
   MessageSquare,
-  RefreshCw
+  RefreshCw,
+  Phone,
+  Clock,
+  Truck,
+  Smartphone
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import EmergencySlaBadge from './EmergencySlaBadge';
+import { computeGstBreakdown } from '../utils/storeHelpers';
 
 const TIMELINE_STEPS = [
   { id: 'Placed', label: 'Order Placed', icon: '📝' },
@@ -37,6 +43,7 @@ export default function OrderTrackingView() {
     setActiveOrderId,
     setActiveView,
     refreshCustomerOrders,
+    fetchOrderEvents,
     isAdminOrStaff,
     isManagementUser,
     PAYMENT_CONFIG
@@ -47,6 +54,25 @@ export default function OrderTrackingView() {
   const [qrMode, setQrMode] = useState('dynamic'); // 'dynamic' | 'merchant'
   const [isRefreshingOrders, setIsRefreshingOrders] = useState(false);
   const [actionMessage, setActionMessage] = useState('');
+  const [orderEvents, setOrderEvents] = useState([]);
+
+  const activeOrderIdKey = activeOrder?.id || '';
+  const activeOrderStatusKey = activeOrder?.status || '';
+
+  useEffect(() => {
+    if (!activeOrderIdKey || !fetchOrderEvents) {
+      return undefined;
+    }
+    let mounted = true;
+    fetchOrderEvents(activeOrderIdKey).then((events) => {
+      if (mounted && Array.isArray(events)) {
+        setOrderEvents(events);
+      }
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [activeOrderIdKey, activeOrderStatusKey, fetchOrderEvents]);
 
   const currentStatus = activeOrder ? activeOrder.status : 'Placed';
   const isCancelled = currentStatus === 'Cancelled';
@@ -61,13 +87,15 @@ export default function OrderTrackingView() {
     return (activeStepIndex / (TIMELINE_STEPS.length - 1)) * 100;
   };
 
-  const handleNextStep = () => {
-    if (isCancelled) {
-      updateOrderStatus(activeOrder.id, 'Placed');
-      return;
+  const handleNextStep = async () => {
+    const nextStatus = isCancelled
+      ? 'Placed'
+      : TIMELINE_STEPS[(activeStepIndex + 1) % TIMELINE_STEPS.length].id;
+    const res = await updateOrderStatus(activeOrder.id, nextStatus);
+    if (res && res.ok === false && res.error) {
+      setActionMessage(res.error);
+      setTimeout(() => setActionMessage(''), 4000);
     }
-    const nextIdx = (activeStepIndex + 1) % TIMELINE_STEPS.length;
-    updateOrderStatus(activeOrder.id, TIMELINE_STEPS[nextIdx].id);
   };
 
   // Only allow cancellation during initial prep stages (Placed, Confirmed, Preparing)
@@ -154,6 +182,11 @@ export default function OrderTrackingView() {
                 <Zap className="w-3 h-3 fill-paper" /> 15-Min Emergency
               </span>
             )}
+            <EmergencySlaBadge
+              isEmergency={activeOrder.isEmergency}
+              status={activeOrder.status}
+              createdAt={activeOrder.createdAt}
+            />
           </div>
           <p className="text-xs text-ink-soft font-sans mt-0.5">
             Placed on {activeOrder.placedAt} • Delivery Slot: <span className="font-semibold text-forest">{activeOrder.deliveryWindow}</span>
@@ -195,7 +228,7 @@ export default function OrderTrackingView() {
           </button>
 
           <a
-            href={`https://wa.me/919989069151?text=${encodeURIComponent(`Hi Nissi Super Stores! I am tracking my order #${activeOrder.id} for ${activeOrder.customerName || 'Customer'}.`)}`}
+            href={`https://wa.me/${(PAYMENT_CONFIG?.supportPhone || '919989069151').replace(/\D/g, '')}?text=${encodeURIComponent(`Hi Nissi Super Stores! I am tracking my order #${activeOrder.id} for ${activeOrder.customerName || 'Customer'}.`)}`}
             target="_blank"
             rel="noopener noreferrer"
             className="px-3 py-1.5 bg-forest/10 hover:bg-forest/20 text-forest font-bold rounded-xl text-xs border border-forest/30 transition-colors flex items-center gap-1.5"
@@ -344,13 +377,25 @@ export default function OrderTrackingView() {
             <div className="w-12 h-12 bg-kumkum text-paper rounded-full flex items-center justify-center mx-auto text-xl font-bold">
               ✕
             </div>
-            <h3 className="font-serif font-bold text-lg text-kumkum">Order Cancelled & Full Refund Initiated</h3>
+            <h3 className="font-serif font-bold text-lg text-kumkum">
+              {activeOrder.paymentStatus === 'Paid'
+                ? 'Order Cancelled & Refund Initiated'
+                : 'Order Cancelled'}
+            </h3>
             <p className="text-xs text-ink-soft max-w-md mx-auto">
-              This order was cancelled. If you paid in advance, any eligible refund will be handled by Nissi Super Stores support.
+              {activeOrder.paymentStatus === 'Paid'
+                ? 'This order was cancelled. Any collected amount will be refunded by Nissi Super Stores support.'
+                : 'This order was cancelled before packing/dispatch. No doorstep payment was collected.'}
             </p>
             {isManagementUser && (
               <button
-                onClick={() => updateOrderStatus(activeOrder.id, 'Placed')}
+                onClick={async () => {
+                  const res = await updateOrderStatus(activeOrder.id, 'Placed');
+                  if (res && res.ok === false && res.error) {
+                    setActionMessage(res.error);
+                    setTimeout(() => setActionMessage(''), 4000);
+                  }
+                }}
                 className="px-4 py-2 bg-kumkum text-paper rounded-xl text-xs font-bold hover:bg-kumkum/90 cursor-pointer"
               >
                 Restore Order Status (Admin)
@@ -373,6 +418,49 @@ export default function OrderTrackingView() {
               <p className="text-ink-soft">{activeOrder.address || ''}</p>
               <p className="text-ink-soft/70 font-mono">{activeOrder.phone || ''}</p>
             </div>
+
+            {activeOrder.assignedRider && (
+              <div className="p-3 bg-forest/5 rounded-xl border border-forest/20 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="text-[10px] font-bold text-forest uppercase tracking-wider flex items-center gap-1">
+                    <Truck className="w-3 h-3" /> Assigned Delivery Partner
+                  </span>
+                  <p className="font-semibold text-ink truncate mt-0.5">{activeOrder.assignedRider}</p>
+                </div>
+                {(() => {
+                  const phoneMatch = String(activeOrder.assignedRider).match(/(\+?\d[\d\s-]{8,14}\d)/);
+                  const cleanDigits = phoneMatch ? phoneMatch[1].replace(/[^\d+]/g, '') : '';
+                  return cleanDigits ? (
+                    <a
+                      href={`tel:${cleanDigits}`}
+                      className="px-2.5 py-1.5 bg-forest text-paper rounded-lg text-[11px] font-bold inline-flex items-center gap-1 shrink-0"
+                    >
+                      <Phone className="w-3 h-3" /> Call Rider
+                    </a>
+                  ) : null;
+                })()}
+              </div>
+            )}
+
+            {orderEvents.length > 0 && (
+              <div className="p-3 bg-paper rounded-xl border border-hairline space-y-1.5">
+                <span className="text-[10px] font-bold text-ink-soft uppercase tracking-wider flex items-center gap-1">
+                  <Clock className="w-3 h-3 text-forest" /> Live Status Log
+                </span>
+                <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                  {orderEvents.map((ev) => (
+                    <div key={ev.id} className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="text-ink truncate">{ev.note}</span>
+                      <span className="text-[10px] text-ink-soft font-mono shrink-0">
+                        {ev.createdAt
+                          ? new Date(ev.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                          : ''}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Order Items Summary */}
@@ -405,6 +493,12 @@ export default function OrderTrackingView() {
                 <span>Delivery Charge</span>
                 <span>{activeOrder.deliveryFee && activeOrder.deliveryFee > 0 ? `+₹${activeOrder.deliveryFee}` : '₹0 (FREE)'}</span>
               </div>
+              {Number(activeOrder.emergencyFee || 0) > 0 && (
+                <div className="flex justify-between font-bold text-kumkum">
+                  <span>15-Min Emergency Charge</span>
+                  <span>+₹{activeOrder.emergencyFee}</span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -538,7 +632,9 @@ export default function OrderTrackingView() {
                 className="w-12 h-12 rounded-full mx-auto mb-1.5 object-cover ring-1 ring-gray-300"
               />
               <h2 className="font-bold text-base tracking-wider uppercase">NISSI SUPER STORES</h2>
-              <p className="text-[10px] text-gray-600">Kirana at Delivery Speed • Hyderabad</p>
+              <p className="text-[10px] text-gray-600">
+                Kirana at Delivery Speed • {activeOrder.pincode ? `Zone PIN ${activeOrder.pincode}` : 'Neighborhood Express'}
+              </p>
               <p className="text-[9px] text-gray-500">Customer Dispatch Receipt</p>
               <p className="text-[10px] font-bold mt-1">ORDER #{activeOrder.id} ({activeOrder.deliveryType})</p>
             </div>
@@ -558,7 +654,7 @@ export default function OrderTrackingView() {
               </div>
               {(activeOrder.items || []).map((it, idx) => (
                 <div key={idx} className="flex justify-between">
-                  <span className="truncate max-w-[220px]">{it.quantity}x {resolveItemName(it)}</span>
+                  <span className="truncate max-w-[220px]">{it.quantity}x {resolveItemName(it)}{it.unit ? ` (${it.unit})` : ''}</span>
                   <span>₹{it.quantity * it.price}</span>
                 </div>
               ))}
@@ -579,13 +675,41 @@ export default function OrderTrackingView() {
                 <span>Delivery Fee:</span>
                 <span>₹{activeOrder.deliveryFee || 0}</span>
               </div>
+              {Number(activeOrder.emergencyFee || 0) > 0 && (
+                <div className="flex justify-between text-red-700 font-semibold">
+                  <span>Emergency Delivery Fee:</span>
+                  <span>+₹{activeOrder.emergencyFee}</span>
+                </div>
+              )}
+              {(() => {
+                const gst = computeGstBreakdown(activeOrder.items || [], products);
+                return (
+                  <div className="pt-1 mt-1 border-t border-dotted border-gray-300 text-[10px] text-gray-700 space-y-0.5">
+                    <div className="flex justify-between">
+                      <span>Taxable Value (Excl. GST):</span>
+                      <span>₹{gst.taxableSubtotal}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>CGST + SGST (Incl.):</span>
+                      <span>₹{gst.cgst} + ₹{gst.sgst} = ₹{gst.totalTax}</span>
+                    </div>
+                  </div>
+                );
+              })()}
               <div className="flex justify-between font-bold text-sm pt-1 border-t border-gray-400">
                 <span>TOTAL PAYABLE:</span>
                 <span>₹{activeOrder.totalAmount}</span>
               </div>
               <div className="text-[10px] text-gray-600 space-y-0.5 pt-0.5">
                 <p>Payment: {activeOrder.paymentMethod || 'COD'}</p>
-                <p>Status: {activeOrder.paymentStatus === 'Paid' ? 'PAID ONLINE (VERIFIED)' : activeOrder.paymentStatus === 'Pending Verification' ? 'PENDING VERIFICATION' : 'UNPAID / CASH ON DELIVERY'}</p>
+                <p>
+                  Status:{' '}
+                  {activeOrder.paymentStatus === 'Paid'
+                    ? 'PAID ONLINE (VERIFIED)'
+                    : activeOrder.paymentStatus?.includes('Verification Pending')
+                    ? 'UTR SUBMITTED (VERIFYING)'
+                    : 'UNPAID / COLLECT ON DELIVERY'}
+                </p>
                 {activeOrder.utr && <p>UTR / Ref: {activeOrder.utr}</p>}
                 <p>UPI Payee: {activeOrder.upiId || PAYMENT_CONFIG?.upiId || 'abicharan07@axl'}</p>
               </div>
@@ -699,6 +823,19 @@ export default function OrderTrackingView() {
             )}
 
             <div className="space-y-2">
+              {activeOrder.paymentStatus !== 'Paid' && (
+                <a
+                  href={
+                    PAYMENT_CONFIG?.generateUpiUri
+                      ? PAYMENT_CONFIG.generateUpiUri(activeOrder.totalAmount, activeOrder.id)
+                      : `upi://pay?pa=${activeOrder.upiId || 'abicharan07@axl'}&pn=Nissi%20Super%20Stores&am=${activeOrder.totalAmount}&cu=INR&tn=Order%20${activeOrder.id}`
+                  }
+                  className="w-full py-2.5 bg-forest hover:bg-forest-soft text-paper font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-xs"
+                >
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span>Open Any UPI App (Pay ₹{activeOrder.totalAmount})</span>
+                </a>
+              )}
               <div className="flex items-center justify-between px-3 py-2 font-mono text-xs font-bold text-forest bg-forest/5 rounded-xl border border-forest/20">
                 <span className="truncate">{activeOrder.upiId || PAYMENT_CONFIG?.upiId || 'abicharan07@axl'}</span>
                 <button

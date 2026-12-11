@@ -4,6 +4,7 @@ export const PAYMENT_CONFIG = {
   upiId: 'abicharan07@axl',
   payeeName: 'Nissi Super Stores',
   merchantName: 'Abhi Charan (Nissi Super Stores)',
+  supportPhone: '919989069151',
   qrCodeUrl: '/payment-qr.jpeg',
   bankProvider: 'Axis Bank / AXL',
   acceptedApps: ['PhonePe', 'Google Pay', 'Paytm', 'BHIM', 'Amazon Pay', 'Cred UPI'],

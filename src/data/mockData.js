@@ -10,6 +10,14 @@ export const CATEGORIES = [
   { id: 'utilities', name: 'Bill Pay & Recharge', nameTe: 'బిల్లులు & రీఛార్జ్', icon: '⚡' },
 ];
 
+export const DEFAULT_DELIVERY_ZONES = [
+  { pincode: '500033', areaName: 'Jubilee Hills', deliveryFee: 10, freeDeliveryMin: 199, emergencyEnabled: true, estimatedMins: 15, isActive: true },
+  { pincode: '500034', areaName: 'Banjara Hills', deliveryFee: 10, freeDeliveryMin: 199, emergencyEnabled: true, estimatedMins: 15, isActive: true },
+  { pincode: '500081', areaName: 'Madhapur / HITEC City', deliveryFee: 15, freeDeliveryMin: 249, emergencyEnabled: true, estimatedMins: 20, isActive: true },
+  { pincode: '500032', areaName: 'Gachibowli', deliveryFee: 15, freeDeliveryMin: 249, emergencyEnabled: false, estimatedMins: 30, isActive: true },
+  { pincode: '500003', areaName: 'Secunderabad', deliveryFee: 15, freeDeliveryMin: 249, emergencyEnabled: false, estimatedMins: 30, isActive: true }
+];
+
 export const INITIAL_PRODUCTS = [
   // Grocery
   {

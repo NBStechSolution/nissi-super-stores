@@ -5,7 +5,7 @@ import { CATEGORIES } from '../data/mockData';
 import { compressImage } from '../utils/imageCompressor';
 
 export default function QuickAddProductModal() {
-  const { isQuickAddOpen, setIsQuickAddOpen, addNewProduct, language } = useStore();
+  const { isQuickAddOpen, setIsQuickAddOpen, addNewProduct, uploadProductImage, language } = useStore();
 
   const fileInputRef = useRef(null);
   const [imageMode, setImageMode] = useState('emoji'); // 'emoji' | 'upload' | 'url'
@@ -21,6 +21,9 @@ export default function QuickAddProductModal() {
     category: 'grocery',
     price: '',
     mrp: '',
+    costPrice: '',
+    gstRate: '0',
+    hsnCode: '',
     unit: '1 kg',
     stock: '25',
     lowStockThreshold: '5',
@@ -47,7 +50,10 @@ export default function QuickAddProductModal() {
 
     try {
       const compressed = await compressImage(file, 600, 600, 0.82);
-      setFormData((prev) => ({ ...prev, image2D: compressed }));
+      const uploadedUrl = uploadProductImage
+        ? await uploadProductImage(compressed, formData.name || 'quick-item')
+        : null;
+      setFormData((prev) => ({ ...prev, image2D: uploadedUrl || compressed }));
       setFormError('');
     } catch (err) {
       setFormError('Failed to process image file.');
@@ -106,6 +112,9 @@ export default function QuickAddProductModal() {
         category: formData.category,
         price: priceNum,
         mrp: mrpNum,
+        costPrice: Math.max(0, parseFloat(formData.costPrice) || 0),
+        gstRate: Math.max(0, parseFloat(formData.gstRate) || 0),
+        hsnCode: String(formData.hsnCode || '').trim(),
         unit: primaryUnit,
         stock: parseInt(formData.stock, 10) || 0,
         lowStockThreshold: parseInt(formData.lowStockThreshold, 10) || 5,
@@ -279,6 +288,44 @@ export default function QuickAddProductModal() {
                 onChange={(e) => setFormData({ ...formData, mrp: e.target.value })}
                 placeholder="e.g. 230"
                 className="w-full px-3 py-2.5 bg-cardcream/70 border border-hairline rounded-xl text-xs text-ink font-semibold focus:outline-none focus:border-forest"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <div>
+              <label className="block text-xs font-bold text-ink mb-1">Cost Price (₹)</label>
+              <input
+                type="number"
+                min="0"
+                step="any"
+                value={formData.costPrice}
+                onChange={(e) => setFormData({ ...formData, costPrice: e.target.value })}
+                placeholder="Optional"
+                className="w-full px-2.5 py-2 bg-cardcream/70 border border-hairline rounded-xl text-xs text-ink font-mono focus:outline-none focus:border-forest"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-ink mb-1">GST %</label>
+              <select
+                value={formData.gstRate}
+                onChange={(e) => setFormData({ ...formData, gstRate: e.target.value })}
+                className="w-full px-2 py-2 bg-cardcream/70 border border-hairline rounded-xl text-xs text-ink font-mono focus:outline-none focus:border-forest"
+              >
+                <option value="0">0%</option>
+                <option value="5">5%</option>
+                <option value="12">12%</option>
+                <option value="18">18%</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-ink mb-1">HSN Code</label>
+              <input
+                type="text"
+                value={formData.hsnCode}
+                onChange={(e) => setFormData({ ...formData, hsnCode: e.target.value })}
+                placeholder="1006"
+                className="w-full px-2.5 py-2 bg-cardcream/70 border border-hairline rounded-xl text-xs text-ink font-mono focus:outline-none focus:border-forest"
               />
             </div>
           </div>
